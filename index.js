@@ -7,6 +7,7 @@
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
+import { normalizeSettings, createSettingsView } from './settings-model.js';
 
 // ── Verify imports ───────────────────────────────────────
 console.log('[BetterImgGen] generateQuietPrompt imported:', typeof generateQuietPrompt);
@@ -30,7 +31,8 @@ const EXTENSION_ID = 'ST-BetterImgGen';
 const EXTENSION_NAME = 'Better Image Generation';
 const SETTINGS_KEY = 'ST-BetterImgGen';
 const LOCALSTORAGE_KEY = 'ST-BetterImgGen-settings';
-const SETTINGS_VERSION = 1;
+// One-time copy of the pre-config (v1) settings, written just before migration.
+const LOCALSTORAGE_V1_BACKUP_KEY = 'ST-BetterImgGen-settings-v1-backup';
 
 // ── SillyTavern media constants ──────────────────────────────
 // Mirrored from public/scripts/constants.js. getContext() does not expose
@@ -54,82 +56,9 @@ const BETTERIMGGEN_MESSAGE_FLAG = 'better_img_gen';
 
 // ── Default Settings ──────────────────────────────────────
 
-const DEFAULT_SETTINGS = {
-    // ComfyUI Connection
-    comfyuiUrl: '',
-    workflowJson: '',
-
-    // Generation Settings
-    model: '',
-    vae: '',
-    sampler: '',
-    scheduler: '',
-    steps: 20,
-    cfgScale: 7,
-    width: 512,
-    height: 512,
-    denoisingStrength: 0.7,
-    seed: -1,
-    clipSkip: 1,
-
-    // Prompt Settings
-    stylePrefix: 'masterpiece, best quality, ',
-    negativePrompt: '',
-    editBeforeGenerate: false,
-
-    // Prompt Templates
-    promptTemplates: [
-        {
-            name: 'Current Scene',
-            instruction: 'Describe the current scene in the following chat as a Stable Diffusion prompt. Focus on the setting, mood, and any characters mentioned. Use [[CharacterName]] to refer to each character by their name in brackets.',
-            locked: true,
-        },
-        {
-            name: 'Custom',
-            instruction: 'Generate a Stable Diffusion prompt based on the chat context. Additional instruction: [[prompt]]',
-            locked: true,
-        },
-        {
-            name: 'No Context',
-            instruction: 'Generate a Stable Diffusion prompt based solely on your knowledge, without using any chat history. Additional instruction: [[prompt]]',
-            locked: true,
-        },
-        {
-            name: 'Portraits',
-            instruction: 'Generate a Stable Diffusion prompt of a character portrait for [[CharacterName]]. Describe their appearance, expression, and any notable features.',
-            locked: true,
-        },
-    ],
-
-    // Generation Modes
-    generationModes: [
-        {
-            name: 'Scene',
-            promptTemplateIndex: 0,
-            description: 'Generate an image of the current scene',
-        },
-        {
-            name: 'Portrait',
-            promptTemplateIndex: 0,
-            description: 'Generate a character portrait',
-        },
-    ],
-
-    // LoRA Rules
-    loraRules: [],
-
-    // Character Tags
-    characterTagGenPrompt: 'The source material below may describe several characters. Generate Stable Diffusion tags describing the visual appearance of the target character only: physical features, hair, eyes, build, clothing, and expression. Ignore every other character. Return only the comma-separated tags, no explanation.',
-    characterTags: {},
-
-    // Cached ComfyUI data
-    cachedModels: [],
-    cachedVAEs: [],
-    cachedSamplers: [],
-    cachedSchedulers: [],
-    cachedLoRAs: [],
-    cacheTimestamp: 0,
-};
+// Defaults, the universal/per-config split and the v1 → v2 migration live in
+// settings-model.js. getSettings() returns a view whose per-config keys read
+// and write the active config.
 
 // Maximum cache age: 1 hour
 const CACHE_MAX_AGE_MS = 60 * 60 * 1000;
@@ -204,50 +133,54 @@ function saveToLocalStorage(settings) {
 
 function persistSettings() {
     saveSettingsDebounced();
-    saveToLocalStorage(getSettings());
+    saveToLocalStorage(getStoredSettings());
+}
+
+/**
+ * Replace the stored settings with a normalised v2 copy of `input` (nothing,
+ * v1 or v2). Before converting v1 data, keep a one-time copy of it in
+ * localStorage, since migration is one-way.
+ */
+function installSettings(input) {
+    const { settings, migrated } = normalizeSettings(input);
+    if (migrated) {
+        try {
+            if (localStorage.getItem(LOCALSTORAGE_V1_BACKUP_KEY) === null) {
+                localStorage.setItem(LOCALSTORAGE_V1_BACKUP_KEY, JSON.stringify(input));
+            }
+        } catch (err) {
+            console.warn('[BetterImgGen] Could not back up v1 settings:', err.message);
+        }
+        console.log('[BetterImgGen] Migrated settings to named configurations (v2). Created config "Default".');
+    }
+    extension_settings[SETTINGS_KEY] = settings;
+    return settings;
 }
 
 async function loadSettings() {
-    // 1. Try to restore from localStorage safety net first
+    // The localStorage safety net wins over ST's copy, as before. Migration
+    // runs inside normalizeSettings, before any defaults are merged (Q12).
     const localData = loadFromLocalStorage();
-    if (localData) {
-        extension_settings[SETTINGS_KEY] = localData;
-    }
-
-    // 2. Fallback: if neither localStorage nor ST has settings, use defaults
-    if (!extension_settings[SETTINGS_KEY]) {
-        extension_settings[SETTINGS_KEY] = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
-    }
-
-    // 3. Merge defaults for any missing keys (handles new fields added in updates)
-    for (const key of Object.keys(DEFAULT_SETTINGS)) {
-        if (extension_settings[SETTINGS_KEY][key] === undefined) {
-            extension_settings[SETTINGS_KEY][key] = JSON.parse(JSON.stringify(DEFAULT_SETTINGS[key]));
-        }
-    }
-
-    // 4. Ensure workflowJson is always a string
-    if (typeof extension_settings[SETTINGS_KEY].workflowJson !== 'string') {
-        console.warn('[BetterImgGen] loadSettings: workflowJson is not a string (type=' + typeof extension_settings[SETTINGS_KEY].workflowJson + '), resetting to empty string.');
-        extension_settings[SETTINGS_KEY].workflowJson = '';
-    }
-
-    // 5. Stamp version for future migrations
-    extension_settings[SETTINGS_KEY]._version = SETTINGS_VERSION;
-
-    // 6. Persist to both localStorage and ST
+    installSettings(localData || extension_settings[SETTINGS_KEY]);
     persistSettings();
 }
 
+/** The raw stored object: universal keys at the top level, per-config keys in `configs`. */
+function getStoredSettings() {
+    // Normalise on first touch too, in case anything reads settings before
+    // loadSettings has run (ST may already hold v1 data at that point).
+    const stored = extension_settings[SETTINGS_KEY];
+    if (!stored || !Array.isArray(stored.configs)) return installSettings(stored);
+    return stored;
+}
+
+/**
+ * Settings as existing callers expect them: per-config keys (model, steps,
+ * workflowJson, loraRules, …) read and write the active config; everything
+ * else is the universal top level.
+ */
 function getSettings() {
-    // Never return DEFAULT_SETTINGS itself: callers write through this object,
-    // and mutating the defaults in place corrupts every later load (loadSettings
-    // deep-clones DEFAULT_SETTINGS to seed missing keys). If settings are not
-    // loaded yet, seed a real store from a clone so writes land somewhere durable.
-    if (!extension_settings[SETTINGS_KEY]) {
-        extension_settings[SETTINGS_KEY] = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
-    }
-    return extension_settings[SETTINGS_KEY];
+    return createSettingsView(getStoredSettings());
 }
 
 function saveSettings() {
@@ -2983,8 +2916,9 @@ function escapeHtml(str) {
 // ── Export/Import ───────────────────────────────────────────
 
 function exportSettings() {
-    const settings = getSettings();
-    // Strip internal _version field so users don't see bookkeeping in their backup
+    const settings = getStoredSettings();
+    // Strip internal _version field so users don't see bookkeeping in their backup.
+    // Import still recognises the file as v2 by its `configs` array.
     const { _version, ...exportData } = settings;
     const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -3001,7 +2935,11 @@ function importSettings(file) {
     reader.onload = (e) => {
         try {
             const imported = JSON.parse(e.target.result);
-            extension_settings[SETTINGS_KEY] = imported;
+            if (!imported || typeof imported !== 'object' || Array.isArray(imported)) {
+                throw new Error('expected a JSON object');
+            }
+            // A v1 backup is migrated exactly as on load.
+            installSettings(imported);
             persistSettings();
             toastr.success('Settings imported successfully.');
         } catch (err) {
