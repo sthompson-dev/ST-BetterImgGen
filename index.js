@@ -1,5 +1,5 @@
 // ============================================================
-// ST-BetterImgGen v1.0.6 — ComfyUI Image Generation Extension for SillyTavern 
+// ST-BetterImgGen v2.0.0 — ComfyUI Image Generation Extension for SillyTavern 
 // Extension ID: ST-BetterImgGen
 // Display Name: Better Image Generation
 // ============================================================
@@ -24,7 +24,7 @@ if (typeof generateQuietPrompt !== 'function') {
 // Logged at module scope, before any other work, so the browser console shows
 // which build is actually being served. If this line is missing or the version
 // is stale, the deployed file (or a cached copy of it) is not the current one.
-const BETTERIMGGEN_BUILD = '1.0.13+nativemedia.2026-09-12';
+const BETTERIMGGEN_BUILD = '2.0.0+configs.2026-12-04';
 console.log(`%c[BetterImgGen] module loaded — build ${BETTERIMGGEN_BUILD}`, 'color:#e07b39;font-weight:bold');
 window.BETTERIMGGEN_BUILD = BETTERIMGGEN_BUILD;
 
