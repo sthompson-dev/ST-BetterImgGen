@@ -32,9 +32,7 @@ SillyTavern/
 │                   ├── settings-model.js
 │                   ├── config-draft.js
 │                   ├── prompt-pipeline.js
-│                   ├── style.css
-│                   └── templates/
-│                       └── settings.html
+│                   └── style.css
 ```
 
 For Docker, ensure the `extensions` volume mount in your `docker-compose.yaml` maps to this directory:
@@ -115,8 +113,6 @@ better-img-gen/
 ├── tests/                       — node --test tests/<file>.test.js
 ├── style.css                    — UI styles
 ├── st-betterimgen.cjs           — ST server plugin (ComfyUI proxy)
-├── templates/
-│   └── settings.html            — Settings modal template
 └── README.md
 ```
 
