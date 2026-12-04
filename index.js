@@ -7,7 +7,8 @@
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
-import { normalizeSettings, createSettingsView } from './settings-model.js';
+import { normalizeSettings, createSettingsView, getActiveConfig } from './settings-model.js';
+import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt } from './prompt-pipeline.js';
 
 // ── Verify imports ───────────────────────────────────────
 console.log('[BetterImgGen] generateQuietPrompt imported:', typeof generateQuietPrompt);
@@ -900,31 +901,7 @@ function saveCharacterTagGenPrompt(prompt) {
     persistSettings();
 }
 
-function replaceCharacterPlaceholders(prompt, charTags) {
-    if (!prompt || !charTags) return prompt;
-    // Matched case-insensitively. Tags are stored under whatever spelling the
-    // source material used, but placeholders are typed by hand, so an exact
-    // match meant [[celeste]] silently failed against a stored "Celeste" and
-    // the placeholder was left in the prompt verbatim.
-    const byLowerName = new Map(
-        Object.keys(charTags).map(key => [key.toLowerCase(), charTags[key]]),
-    );
-    return prompt.replace(/\[\[([^\]]+)\]\]/g, (match, name) => {
-        // Leave unmatched placeholders as-is
-        return byLowerName.get(name.trim().toLowerCase()) || match;
-    });
-}
-
 // ── Generation Pipeline (Epic 7) ─────────────────────────
-
-function getGenerationModes() {
-    return getSettings().generationModes || [];
-}
-
-function saveGenerationModes(modes) {
-    getSettings().generationModes = modes;
-    persistSettings();
-}
 
 /**
  * Escape a string for literal use inside a RegExp.
@@ -1073,13 +1050,6 @@ function getChatContext(modeName) {
         const role = msg.is_user ? 'User' : msg.name || 'Character';
         return `${role}: ${msg.mes}`;
     }).join('\n');
-}
-
-function buildLlmPrompt(template, chatContext) {
-    if (template.instruction && chatContext) {
-        return template.instruction + '\n\nChat Context:\n' + chatContext;
-    }
-    return template.instruction || '';
 }
 
 /**
@@ -1386,15 +1356,6 @@ async function callLlmForPrompt(llmPrompt) {
     }
 
     return trimmed;
-}
-
-function assembleFinalPositivePrompt(llmGeneratedPrompt, charTags, stylePrefix) {
-    let prompt = llmGeneratedPrompt || '';
-    prompt = replaceCharacterPlaceholders(prompt, charTags);
-    if (stylePrefix) {
-        prompt = stylePrefix + prompt;
-    }
-    return prompt;
 }
 
 function substitutePlaceholders(workflowJson, settings, positivePrompt, negativePrompt, seed) {
@@ -1778,7 +1739,15 @@ async function onImageSwiped({ message, element, direction }) {
 
 let generationHistory = [];
 
-async function generateImage(modeName, characterOverride) {
+/**
+ * Run one mode of the active config end to end. This is the single generation
+ * function (Q17): the generate dialog and /bimg both come through here. It
+ * reads the saved config, never an unsaved draft.
+ *
+ * @param {string} modeId Stable id of a mode in the active config.
+ * @param {{characterName?: string, freeText?: string}} inputs What the mode asked the user for.
+ */
+async function generateImage(modeId, inputs = {}) {
     if (isGenerationRunning) {
         toastr.warning('A generation is already in progress.');
         return;
@@ -1790,49 +1759,46 @@ async function generateImage(modeName, characterOverride) {
         return;
     }
 
+    const config = getActiveConfig(getStoredSettings());
+    const mode = config?.modes.find(m => m.id === modeId);
+    if (!mode) {
+        toastr.error('That mode no longer exists in the active config.');
+        return;
+    }
+    const missing = missingModeInput(mode, inputs);
+    if (missing) {
+        toastr.warning(missing);
+        return;
+    }
+
     isGenerationRunning = true;
     toastr.info('Generating...');
 
     try {
-        // 1. Find the generation mode
-        const modes = getGenerationModes();
-        const mode = modes.find(m => m.name === modeName) || modes[0];
-        const templateIndex = mode ? mode.promptTemplateIndex : 0;
-        const templates = getPromptTemplates();
-        const template = templates[templateIndex] || templates[0];
+        // 1. Pass 1: fill [[CharacterName]] / [[prompt]], add chat context if the mode uses it
+        const instruction = buildModeInstruction(mode, inputs);
+        const chatContext = mode.usesChatContext ? getChatContext() : '';
+        const llmPrompt = buildLlmPrompt(instruction, chatContext);
+        console.log(`[BetterImgGen] Config "${config.name}" (${config.dialect}), mode "${mode.name}". Full LLM prompt being sent:\n` + llmPrompt);
 
-        // 2. If a character override is provided, replace [[character]] in the template instruction
-        let effectiveInstruction = template.instruction;
-        if (characterOverride) {
-            effectiveInstruction = effectiveInstruction.replace(/\[\[character\]\]/gi, characterOverride);
+        // 2. Call the LLM for the image prompt
+        let sdPrompt = llmPrompt ? await callLlmForPrompt(llmPrompt) : '';
+
+        // 3. Passes 2 and 3: character tags (tags dialect only), then style prefix.
+        // Done before the editor so the user sees resolved tags, not [[Name]].
+        const { prompt: finalPrompt, unmatched } = assemblePositivePrompt(sdPrompt, {
+            characterTags: getCharacterTags(),
+            dialect: config.dialect,
+            stylePrefix: config.stylePrefix,
+        });
+        if (unmatched.length) {
+            toastr.warning(`No stored tags for ${unmatched.join(', ')}`);
         }
 
-        // 3. Get chat context
-        const chatContext = template.name === 'No Context' ? '' : getChatContext(modeName);
-
-        // 4. Build LLM prompt using the (possibly modified) instruction
-        const effectiveTemplate = { ...template, instruction: effectiveInstruction };
-        const llmPrompt = buildLlmPrompt(effectiveTemplate, chatContext);
-
-        // 5. Log the full LLM prompt to console
-        console.log('[BetterImgGen] Full LLM prompt being sent:\n' + llmPrompt);
-
-        // 6. Call LLM for SD prompt
-        let sdPrompt = '';
-        if (llmPrompt) {
-            sdPrompt = await callLlmForPrompt(llmPrompt);
-        }
-
-        // 7. Assemble final positive prompt with character tags and style prefix
-        // (Do this before the editor so the user sees resolved tags, not [[Name]] placeholders)
-        const charTags = getCharacterTags();
-        const finalPrompt = assembleFinalPositivePrompt(sdPrompt, charTags, s.stylePrefix);
-
-        // 8. Edit prompt before generation if enabled
+        // 4. Edit prompt before generation if enabled
         if (s.editBeforeGenerate && finalPrompt) {
             const edited = await showPromptEditor(finalPrompt);
             if (edited === null) {
-                isGenerationRunning = false;
                 toastr.info('Generation cancelled.');
                 return;
             }
@@ -1841,13 +1807,13 @@ async function generateImage(modeName, characterOverride) {
             sdPrompt = finalPrompt;
         }
 
-        // 9. Render it: LoRA matching, workflow, ComfyUI, stored image
+        // 5. Render it: LoRA matching, workflow, ComfyUI, stored image
         const result = await renderPromptToImage(sdPrompt, s);
 
-        // 10. Post it to chat as a native media message
+        // 6. Post it to chat as a native media message
         await postImageToChat(result);
 
-        // 11. Store in generation history for swiping
+        // 7. Store in generation history for swiping
         generationHistory.push({
             imagePath: result.url,
             prompt: result.prompt,
@@ -2011,23 +1977,33 @@ function openTagGenerationDialog(presetName = '') {
 // ── Generate Image Dialog ─────────────────────────────────
 
 /**
- * Show a dialog for generating images using any prompt template.
- * The dropdown is populated from promptTemplates.
- * Conditional inputs appear based on the selected template.
+ * Dialog for generating an image with one of the active config's modes (Q15).
+ * Shows which config will run; switching configs happens in settings (Q16).
+ * The character and prompt fields appear according to the mode's flags.
+ *
+ * @param {string} preselectedModeId Mode to select when the dialog opens.
  */
-function showGenerateImageDialog() {
-    const templates = getPromptTemplates();
-    const templateOptions = templates.map((t, i) =>
-        `<option value="${i}">${escapeHtml(t.name)}</option>`
+function showGenerateImageDialog(preselectedModeId = '') {
+    const config = getActiveConfig(getStoredSettings());
+    const modes = config?.modes || [];
+    const modeOptions = modes.map(m =>
+        `<option value="${escapeHtml(m.id)}"${m.id === preselectedModeId ? ' selected' : ''}>${escapeHtml(m.name)}</option>`
     ).join('');
 
     const dialogHtml = `
         <div id="better-img-gen-generate-dialog" title="Generate Image">
             <div style="padding:12px;">
                 <div class="better-img-gen-field" style="margin-bottom:12px;">
-                    <label>Selection mode</label>
-                    <select class="better-img-gen-select" id="better-img-gen-generate-template">
-                        ${templateOptions}
+                    <label>Config</label>
+                    <div id="better-img-gen-generate-config" style="color:#d4c4a8;font-weight:bold;">
+                        ${escapeHtml(config?.name || '')}
+                        <span style="color:#8a7a60;font-weight:normal;">(${escapeHtml(config?.dialect || '')})</span>
+                    </div>
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:12px;">
+                    <label>Mode</label>
+                    <select class="better-img-gen-select" id="better-img-gen-generate-mode">
+                        ${modeOptions}
                     </select>
                 </div>
                 <div class="better-img-gen-field" style="margin-bottom:12px;display:none;" id="better-img-gen-char-name-field">
@@ -2053,151 +2029,60 @@ function showGenerateImageDialog() {
         close: function() { $(this).dialog('destroy').remove(); }
     });
 
-    // Show/hide conditional fields based on template selection
-    document.getElementById('better-img-gen-generate-template').addEventListener('change', function() {
-        const idx = parseInt(this.value);
-        const templates_list = getPromptTemplates();
-        const template = templates_list[idx];
-        const charField = document.getElementById('better-img-gen-char-name-field');
-        const promptField = document.getElementById('better-img-gen-prompt-field');
+    const modeSelect = document.getElementById('better-img-gen-generate-mode');
+    const selectedMode = () => modes.find(m => m.id === modeSelect.value);
 
-        charField.style.display = 'none';
-        promptField.style.display = 'none';
-
-        if (template && template.name === 'Portraits') {
-            charField.style.display = 'block';
-        } else if (template && (template.name === 'No Context' || template.name === 'Custom')) {
-            promptField.style.display = 'block';
-        }
+    // Show the inputs the selected mode needs
+    modeSelect.addEventListener('change', () => {
+        const mode = selectedMode();
+        document.getElementById('better-img-gen-char-name-field').style.display = mode?.needsCharacter ? 'block' : 'none';
+        document.getElementById('better-img-gen-prompt-field').style.display = mode?.needsFreeText ? 'block' : 'none';
     });
-
-    // Trigger initial state
-    document.getElementById('better-img-gen-generate-template').dispatchEvent(new Event('change'));
+    modeSelect.dispatchEvent(new Event('change'));
 
     document.getElementById('better-img-gen-generate-btn').addEventListener('click', async () => {
-        const idx = parseInt(document.getElementById('better-img-gen-generate-template').value);
-        const templates_list = getPromptTemplates();
-        const template = templates_list[idx];
-        if (!template) {
-            toastr.warning('Please select a template.');
+        const mode = selectedMode();
+        if (!mode) {
+            toastr.warning('Please select a mode.');
             return;
         }
 
-        let characterName = '';
-        let customPrompt = '';
-
-        if (template.name === 'Portraits') {
-            characterName = document.getElementById('better-img-gen-generate-char-name').value.trim();
-            if (!characterName) {
-                toastr.warning('Please enter a character name.');
-                return;
-            }
-        } else if (template.name === 'No Context' || template.name === 'Custom') {
-            customPrompt = document.getElementById('better-img-gen-generate-prompt').value.trim();
-            if (!customPrompt) {
-                toastr.warning('Please enter a prompt description.');
-                return;
-            }
+        const inputs = {
+            characterName: mode.needsCharacter ? document.getElementById('better-img-gen-generate-char-name').value : '',
+            freeText: mode.needsFreeText ? document.getElementById('better-img-gen-generate-prompt').value : '',
+        };
+        const missing = missingModeInput(mode, inputs);
+        if (missing) {
+            toastr.warning(missing);
+            return;
         }
 
         dlg.dialog('close');
-        await generateImageFromTemplate(template, characterName, customPrompt);
+        await generateImage(mode.id, inputs);
     });
-}
-
-/**
- * Generate an image using a specific prompt template with optional
- * character name or custom prompt injection.
- * @param {object} template - The prompt template object
- * @param {string} characterName - Character name for Portraits mode
- * @param {string} customPrompt - Custom prompt for No Context / Custom mode
- */
-async function generateImageFromTemplate(template, characterName, customPrompt) {
-    if (isGenerationRunning) {
-        toastr.warning('A generation is already in progress.');
-        return;
-    }
-
-    const s = getSettings();
-    if (!s.comfyuiUrl) {
-        toastr.error('Please configure the ComfyUI URL in settings first.');
-        return;
-    }
-
-    isGenerationRunning = true;
-    toastr.info('Generating...');
-
-    try {
-        // 1. Build the effective instruction by substituting placeholders
-        let effectiveInstruction = template.instruction;
-        if (characterName) {
-            effectiveInstruction = effectiveInstruction.replace(/\[\[CharacterName\]\]/g, characterName);
-        }
-        if (customPrompt) {
-            effectiveInstruction = effectiveInstruction.replace(/\[\[prompt\]\]/g, customPrompt);
-        }
-
-        // 2. Get chat context (skip for No Context)
-        const chatContext = template.name === 'No Context' ? '' : getChatContext(template.name);
-
-        // 3. Build LLM prompt
-        const effectiveTemplate = { ...template, instruction: effectiveInstruction };
-        const llmPrompt = buildLlmPrompt(effectiveTemplate, chatContext);
-
-        // 4. Log the full LLM prompt to console
-        console.log('[BetterImgGen] Full LLM prompt being sent:\n' + llmPrompt);
-
-        // 5. Call LLM for SD prompt
-        let sdPrompt = '';
-        if (llmPrompt) {
-            sdPrompt = await callLlmForPrompt(llmPrompt);
-        }
-
-        // 6. Assemble final positive prompt with character tags and style prefix
-        // (Do this before the editor so the user sees resolved tags, not [[Name]] placeholders)
-        const charTags = getCharacterTags();
-        const finalPrompt = assembleFinalPositivePrompt(sdPrompt, charTags, s.stylePrefix);
-
-        // 7. Edit prompt before generation if enabled
-        if (s.editBeforeGenerate && finalPrompt) {
-            const edited = await showPromptEditor(finalPrompt);
-            if (edited === null) {
-                isGenerationRunning = false;
-                toastr.info('Generation cancelled.');
-                return;
-            }
-            sdPrompt = edited;
-        } else {
-            sdPrompt = finalPrompt;
-        }
-
-        // 8. Render it: LoRA matching, workflow, ComfyUI, stored image
-        const result = await renderPromptToImage(sdPrompt, s);
-
-        // 9. Post it to chat as a native media message
-        await postImageToChat(result);
-
-        // 10. Store in generation history for swiping
-        generationHistory.push({
-            imagePath: result.url,
-            prompt: result.prompt,
-            seed: result.seed,
-            timestamp: Date.now(),
-        });
-
-        toastr.success('Image generated!');
-    } catch (err) {
-        toastr.error('Generation failed: ' + err.message);
-        console.error('[BetterImgGen]', err);
-    } finally {
-        isGenerationRunning = false;
-    }
 }
 
 // ── Generation Pipeline Wrapper ──────────────────────────
 
-function triggerGeneration(mode) {
-    generateImage(mode);
+/**
+ * /bimg <mode>: look the mode up by name in the active config, defaulting to
+ * Current Scene. A mode that needs typed input opens the dialog instead.
+ */
+function triggerGeneration(modeName) {
+    const modes = getActiveConfig(getStoredSettings())?.modes || [];
+    const wanted = String(modeName || '').trim().toLowerCase();
+    const mode = (wanted && modes.find(m => m.name.toLowerCase() === wanted))
+        || modes.find(m => m.fixedKey === 'current-scene')
+        || modes[0];
+    if (!mode) {
+        toastr.error('The active config has no modes.');
+        return;
+    }
+    if (mode.needsCharacter || mode.needsFreeText) {
+        showGenerateImageDialog(mode.id);
+        return;
+    }
+    generateImage(mode.id);
 }
 
 // ── Settings Modal (Epic 2) ────────────────────────────────
