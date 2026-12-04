@@ -7,7 +7,12 @@
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
-import { normalizeSettings, createSettingsView, getActiveConfig } from './settings-model.js';
+import { normalizeSettings, createSettingsView, getActiveConfig, makeId } from './settings-model.js';
+import {
+    createDraft, dirtyPanels, isDirty, validateDraft, commitDraft,
+    validateConfigName, uniqueName, addConfig, duplicateConfig, renameConfig, deleteConfig,
+    addMode, removeMode, loadTemplateIntoMode, serverOptions, missingServerValues,
+} from './config-draft.js';
 import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt } from './prompt-pipeline.js';
 
 // ── Verify imports ───────────────────────────────────────
@@ -584,9 +589,8 @@ async function testConnection(comfyUrl) {
     }
 }
 
+/** The saved workflow of the active config. Never the modal's unsaved draft. */
 function getWorkflowJson() {
-    const editor = document.getElementById('better-img-gen-workflow-editor');
-    if (editor) return editor.value;
     let val = getSettings().workflowJson;
     if (typeof val !== 'string') {
         console.warn('[BetterImgGen] workflowJson is not a string (type=' + typeof val + '), resetting to empty string.');
@@ -694,50 +698,10 @@ function findMatchingBrace(str, startPos) {
     return -1; // No matching brace found
 }
 
-// ── Prompt Template System (Epic 4) ──────────────────────
-
-function getPromptTemplates() {
-    return getSettings().promptTemplates || [];
-}
-
-function savePromptTemplate(index, template) {
-    const s = getSettings();
-    if (index >= 0 && index < s.promptTemplates.length) {
-        s.promptTemplates[index] = template;
-    } else {
-        s.promptTemplates.push(template);
-    }
-    persistSettings();
-}
-
-function deletePromptTemplate(index) {
-    const s = getSettings();
-    const templates = s.promptTemplates || [];
-    if (index >= 0 && index < templates.length) {
-        if (templates[index].locked) {
-            toastr.warning(`'${templates[index].name}' is a standard template and cannot be deleted.`);
-            return false;
-        }
-        if (templates.length <= 1) {
-            toastr.warning('Cannot delete the last template.');
-            return false;
-        }
-        templates.splice(index, 1);
-        persistSettings();
-        return true;
-    }
-    return false;
-}
-
 // ── LoRA Auto-Loading (Epic 5) ──────────────────────────
 
 function getLoraRules() {
     return getSettings().loraRules || [];
-}
-
-function saveLoraRules(rules) {
-    getSettings().loraRules = rules;
-    persistSettings();
 }
 
 function matchLoraKeywords(prompt, rule) {
@@ -2086,181 +2050,407 @@ function triggerGeneration(modeName) {
 }
 
 // ── Settings Modal (Epic 2) ────────────────────────────────
+//
+// Two save regimes, made visible (Q11, option A):
+//   - CONFIG panels (Generation / Modes / LoRA Rules) edit `configDraft`, a
+//     working copy of the active config. Save commits it, Revert throws it
+//     away, and closing the modal or switching config while it differs asks
+//     first. Generation always reads the saved config.
+//   - UNIVERSAL panels (Templates / Characters / Server) write straight to the
+//     stored settings and carry no save controls.
+// The modal is rebuilt on every open, so a draft never outlives it.
+
+const MODAL_ID = 'better-img-gen-modal';
+const CONFIG_PANELS = ['generation', 'modes', 'lora'];
+const UNIVERSAL_PANELS = ['templates', 'characters', 'server'];
 
 let settingsModal = null;
+let configDraft = null;
+
+function savedActiveConfig() {
+    return getActiveConfig(getStoredSettings());
+}
+
+function draftIsDirty() {
+    return !!configDraft && isDirty(configDraft, savedActiveConfig());
+}
+
+/** True when there is no unsaved draft to lose, or the user agrees to lose it. */
+function confirmDiscardDraft() {
+    if (!draftIsDirty()) return true;
+    return confirm(`Discard unsaved changes to "${savedActiveConfig().name}"?`);
+}
 
 function openSettingsModal() {
     if (settingsModal) {
-        settingsModal.dialog('open');
+        settingsModal.dialog('moveToTop');
         return;
     }
+    configDraft = createDraft(savedActiveConfig());
 
-    const modalId = 'better-img-gen-modal';
+    const sidebarItem = (panel, icon, label, active = false) => `
+        <div class="better-img-gen-sidebar-item${active ? ' active' : ''}" data-panel="${panel}">
+            <span class="better-img-gen-sidebar-icon">${icon}</span>
+            <span>${label}</span>
+        </div>`;
+    const panels = [...CONFIG_PANELS, ...UNIVERSAL_PANELS].map((panel, i) =>
+        `<div class="better-img-gen-panel${i ? ' hidden' : ''}" id="better-img-gen-panel-${panel}"></div>`,
+    ).join('');
+
     const html = `
-        <div id="${modalId}" title="Better Image Generation Settings" class="better-img-gen-modal">
+        <div id="${MODAL_ID}" class="better-img-gen-modal">
+            <div class="better-img-gen-configbar" id="better-img-gen-configbar"></div>
             <div class="better-img-gen-modal-layout">
                 <div class="better-img-gen-sidebar">
-                    <div class="better-img-gen-sidebar-item active" data-panel="main-config">
-                        <span class="better-img-gen-sidebar-icon">⚙</span>
-                        <span>Main Config</span>
-                    </div>
-                    <div class="better-img-gen-sidebar-item" data-panel="prompts">
-                        <span class="better-img-gen-sidebar-icon">💬</span>
-                        <span>Prompts</span>
-                    </div>
-                    <div class="better-img-gen-sidebar-item" data-panel="lora">
-                        <span class="better-img-gen-sidebar-icon">🎨</span>
-                        <span>LoRA Handling</span>
-                    </div>
-                    <div class="better-img-gen-sidebar-item" data-panel="characters">
-                        <span class="better-img-gen-sidebar-icon">👤</span>
-                        <span>Characters</span>
-                    </div>
+                    <div class="better-img-gen-sidebar-group" id="better-img-gen-sidebar-config-group">Config</div>
+                    ${sidebarItem('generation', '⚙', 'Generation', true)}
+                    ${sidebarItem('modes', '💬', 'Modes')}
+                    ${sidebarItem('lora', '🎨', 'LoRA Rules')}
+                    <div class="better-img-gen-sidebar-group second">Universal</div>
+                    ${sidebarItem('templates', '📋', 'Templates')}
+                    ${sidebarItem('characters', '👤', 'Characters')}
+                    ${sidebarItem('server', '🔌', 'Server')}
                 </div>
-        <div class="better-img-gen-content">
-                    <div class="better-img-gen-panel" id="better-img-gen-panel-main-config">
-                        ${buildMainConfigPanel()}
-                    </div>
-                    <div class="better-img-gen-panel hidden" id="better-img-gen-panel-prompts">
-                        ${buildPromptsPanel()}
-                    </div>
-                    <div class="better-img-gen-panel hidden" id="better-img-gen-panel-lora">
-                        ${buildLoraPanel()}
-                    </div>
-                    <div class="better-img-gen-panel hidden" id="better-img-gen-panel-characters">
-                        ${buildCharactersPanel()}
-                    </div>
-                </div>
+                <div class="better-img-gen-content">${panels}</div>
             </div>
             <div class="better-img-gen-footer">
                 <div class="better-img-gen-pipeline-hint">
                     Chat → LLM → [[replace]] → Style Prefix → ComfyUI
                 </div>
                 <div class="better-img-gen-footer-actions">
-                    <button class="menu-button better-img-gen-import-btn" id="better-img-gen-import-btn">Import</button>
-                    <button class="menu-button better-img-gen-export-btn" id="better-img-gen-export-btn">Export</button>
-                    <button class="menu-button better-img-gen-save-btn" id="better-img-gen-save-btn">Save All Settings</button>
+                    <button class="menu-button" id="better-img-gen-close-btn">Close</button>
                 </div>
             </div>
         </div>
     `;
-
-    // Append modal HTML to body
     document.body.insertAdjacentHTML('beforeend', html);
 
-    // Create jQuery UI dialog
-    settingsModal = $(`#${modalId}`).dialog({
+    settingsModal = $(`#${MODAL_ID}`).dialog({
         title: 'Better Image Generation Settings',
         width: 900,
-        height: 650,
+        height: 680,
         modal: true,
         draggable: true,
         resizable: true,
         autoOpen: true,
-        close: () => {
-            // Save on close
-            persistSettings();
+        // Close, ✕ and Escape all come through here.
+        beforeClose: () => confirmDiscardDraft(),
+        close: function () {
+            $(this).dialog('destroy').remove();
+            settingsModal = null;
+            configDraft = null;
         },
     });
 
-    // Wire sidebar navigation
-    $(`#${modalId}`).on('click', '.better-img-gen-sidebar-item', function () {
-        const panel = $(this).data('panel');
-        $(this).closest('.better-img-gen-sidebar').find('.better-img-gen-sidebar-item').removeClass('active');
+    renderConfigBar();
+    renderConfigPanels();
+    renderUniversalPanels();
+    wireSettingsModal($(`#${MODAL_ID}`));
+}
+
+// ── Rendering ─────────────────────────────────────────────
+
+function setPanelHtml(panel, html) {
+    const el = document.getElementById(`better-img-gen-panel-${panel}`);
+    if (el) el.innerHTML = html;
+}
+
+function renderConfigBar() {
+    const bar = document.getElementById('better-img-gen-configbar');
+    if (!bar) return;
+    const s = getStoredSettings();
+    const active = savedActiveConfig();
+    const lastOne = s.configs.length <= 1;
+    bar.innerHTML = `
+        <span class="better-img-gen-configbar-label">Config</span>
+        <select class="better-img-gen-select" id="better-img-gen-config-select">
+            ${s.configs.map(c => `<option value="${escapeHtml(c.id)}"${c.id === active.id ? ' selected' : ''}>${escapeHtml(c.name)} (${escapeHtml(c.dialect)})</option>`).join('')}
+        </select>
+        <button class="better-img-gen-btn better-img-gen-btn-small" data-config-action="new">New</button>
+        <button class="better-img-gen-btn better-img-gen-btn-small" data-config-action="duplicate">Duplicate</button>
+        <button class="better-img-gen-btn better-img-gen-btn-small" data-config-action="rename">Rename</button>
+        <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-danger" data-config-action="delete"
+                ${lastOne ? 'disabled title="The last config cannot be deleted."' : ''}>Delete</button>
+        <span class="better-img-gen-spacer"></span>
+        <span class="better-img-gen-server-warning" id="better-img-gen-server-warning" hidden></span>
+        <span class="better-img-gen-dirty" id="better-img-gen-dirty" hidden>Unsaved changes</span>
+        <button class="better-img-gen-btn better-img-gen-btn-small" data-config-action="revert">Revert</button>
+        <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-primary" data-config-action="save">Save</button>
+    `;
+    const group = document.getElementById('better-img-gen-sidebar-config-group');
+    if (group) group.textContent = `Config — ${active.name}`;
+    updateDraftState();
+}
+
+/** Refresh everything that depends on how the draft differs from the saved config. */
+function updateDraftState() {
+    if (!configDraft) return;
+    const s = getStoredSettings();
+    const dirty = dirtyPanels(configDraft, savedActiveConfig());
+
+    const marker = document.getElementById('better-img-gen-dirty');
+    if (marker) marker.hidden = dirty.size === 0;
+    document.querySelectorAll(`#${MODAL_ID} [data-config-action="save"], #${MODAL_ID} [data-config-action="revert"]`)
+        .forEach(btn => { btn.disabled = dirty.size === 0; });
+    document.querySelectorAll(`#${MODAL_ID} .better-img-gen-sidebar-item`).forEach(item => {
+        item.classList.toggle('dirty', dirty.has(item.dataset.panel));
+    });
+
+    // Q21: warn, but never block, when the config uses something the server does not list.
+    const warning = document.getElementById('better-img-gen-server-warning');
+    if (warning) {
+        const missing = missingServerValues(configDraft, s);
+        warning.hidden = missing.length === 0;
+        warning.textContent = `⚠ Not on server: ${missing.map(m => m.label).join(', ')}`;
+        warning.title = missing.map(m => `${m.label}: ${m.value}`).join('\n')
+            + '\n\nGeneration will still send these. Test Connection again if the list is out of date.';
+    }
+}
+
+function renderConfigPanels() {
+    setPanelHtml('generation', buildGenerationPanel(configDraft));
+    setPanelHtml('modes', buildModesPanel(configDraft));
+    setPanelHtml('lora', buildLoraPanel(configDraft));
+    refreshCharactersPanel(); // its prose note follows the draft's dialect
+    updateDraftState();
+}
+
+function renderUniversalPanels() {
+    setPanelHtml('templates', buildTemplatesPanel());
+    refreshCharactersPanel();
+    setPanelHtml('server', buildServerPanel());
+}
+
+/** Start a fresh draft from the saved active config and redraw. */
+function resetDraft() {
+    configDraft = createDraft(savedActiveConfig());
+    renderConfigBar();
+    renderConfigPanels();
+}
+
+// ── Wiring ────────────────────────────────────────────────
+
+/** All handlers are delegated from the modal root, so re-rendered panels need no rewiring. */
+function wireSettingsModal($modal) {
+    // Sidebar navigation
+    $modal.on('click', '.better-img-gen-sidebar-item', function () {
+        const panel = this.dataset.panel;
+        $modal.find('.better-img-gen-sidebar-item').removeClass('active');
         $(this).addClass('active');
-        $(`#${modalId}`).find('.better-img-gen-panel').addClass('hidden');
-        $(`#better-img-gen-panel-${panel}`).removeClass('hidden');
+        $modal.find('.better-img-gen-panel').addClass('hidden');
+        $modal.find(`#better-img-gen-panel-${panel}`).removeClass('hidden');
     });
 
-    // Wire import button
-    document.getElementById('better-img-gen-import-btn').addEventListener('click', () => {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.json';
-        input.addEventListener('change', (e) => {
-            if (e.target.files[0]) {
-                importSettings(e.target.files[0]);
-            }
-        });
-        input.click();
+    $modal.on('click', '#better-img-gen-close-btn', () => settingsModal?.dialog('close'));
+
+    // Expandable cards (modes, templates, characters)
+    $modal.on('click', '.better-img-gen-card-header', function () {
+        $(this).closest('.better-img-gen-card').toggleClass('expanded');
     });
 
-    // Wire export button
-    document.getElementById('better-img-gen-export-btn').addEventListener('click', exportSettings);
+    wireConfigBar($modal);
+    wireGenerationPanel($modal);
+    wireModesPanel($modal);
+    wireLoraPanel($modal);
+    wireTemplatesPanel($modal);
+    wireServerPanel($modal);
+}
 
-    // Wire save button
-    document.getElementById('better-img-gen-save-btn').addEventListener('click', () => {
-        persistSettings();
-        toastr.success('Settings saved.');
-    });
-
-    // ── Wire all modal interactions ─────────────────────
-
-    // Connection: Test
-    document.getElementById('better-img-gen-test-connection').addEventListener('click', async () => {
-        const btn = document.getElementById('better-img-gen-test-connection');
-        const urlInput = document.getElementById('better-img-gen-comfyui-url');
-        const url = urlInput.value.trim();
-        if (!url) {
-            toastr.warning('Please enter a ComfyUI URL.');
+function wireConfigBar($modal) {
+    $modal.on('change', '#better-img-gen-config-select', function () {
+        if (this.value === configDraft.id) return;
+        if (!confirmDiscardDraft()) {
+            this.value = configDraft.id;
             return;
         }
-        // Save URL
-        getSettings().comfyuiUrl = url;
-
-        btn.disabled = true;
-        btn.textContent = 'Testing...';
-        try {
-            const result = await testConnection(url);
-            if (result.success) {
-                toastr.success('Connection successful! Cached ' + result.data.cachedModels.length + ' models, ' + result.data.cachedLoRAs.length + ' LoRAs.');
-                // Refresh dropdowns
-                refreshSettingsDropdowns();
-            } else {
-                toastr.error('Connection failed: ' + result.error);
-            }
-        } finally {
-            btn.disabled = false;
-            btn.textContent = 'Test Connection';
-        }
+        getStoredSettings().activeConfigId = this.value;
+        persistSettings();
+        resetDraft();
     });
 
-    // Workflow: Load from file
-    document.getElementById('better-img-gen-load-workflow').addEventListener('click', () => {
+    $modal.on('click', '[data-config-action]', async function () {
+        const s = getStoredSettings();
+        const active = savedActiveConfig();
+        const names = s.configs.map(c => c.name);
+        try {
+            switch (this.dataset.configAction) {
+                case 'save':
+                    saveConfigDraft();
+                    return;
+                case 'revert':
+                    configDraft = createDraft(active);
+                    renderConfigPanels();
+                    return;
+                case 'new': {
+                    if (!confirmDiscardDraft()) return;
+                    const details = await askConfigDetails({
+                        title: 'New config', okLabel: 'Create',
+                        name: uniqueName('New config', names), withDialect: true, dialect: active.dialect,
+                    });
+                    if (!details) return;
+                    addConfig(s, details);
+                    toastr.success(`Created "${details.name}".`);
+                    break;
+                }
+                case 'duplicate': {
+                    if (!confirmDiscardDraft()) return;
+                    const details = await askConfigDetails({
+                        title: `Duplicate "${active.name}"`, okLabel: 'Duplicate',
+                        name: uniqueName(`${active.name} copy`, names),
+                    });
+                    if (!details) return;
+                    duplicateConfig(s, active.id, details.name);
+                    break;
+                }
+                case 'rename': {
+                    const details = await askConfigDetails({
+                        title: `Rename "${active.name}"`, okLabel: 'Rename', name: active.name, exceptId: active.id,
+                    });
+                    if (!details) return;
+                    renameConfig(s, active.id, details.name);
+                    configDraft.name = details.name;
+                    persistSettings();
+                    renderConfigBar(); // a rename keeps the draft
+                    return;
+                }
+                case 'delete': {
+                    const lost = draftIsDirty() ? ' Its unsaved changes are lost too.' : '';
+                    if (!confirm(`Delete the config "${active.name}"? This cannot be undone.${lost}`)) return;
+                    deleteConfig(s, active.id);
+                    toastr.success(`Deleted "${active.name}".`);
+                    break;
+                }
+                default:
+                    return;
+            }
+            persistSettings();
+            resetDraft();
+        } catch (err) {
+            toastr.error(err.message);
+        }
+    });
+}
+
+function saveConfigDraft() {
+    const error = validateDraft(configDraft);
+    if (error) {
+        toastr.warning(error);
+        return;
+    }
+    const saved = commitDraft(getStoredSettings(), configDraft);
+    persistSettings();
+    configDraft = createDraft(saved);
+    renderConfigBar(); // the dropdown shows the saved dialect
+    toastr.success(`Saved "${saved.name}".`);
+}
+
+/**
+ * Small dialog asking for a config name, and for New the prompt format.
+ * @returns {Promise<{name: string, dialect?: string}|null>} null when cancelled.
+ */
+function askConfigDetails({ title, okLabel, name, withDialect = false, dialect = 'tags', exceptId = null }) {
+    return new Promise(resolve => {
+        const $dlg = $(`
+            <div style="padding:12px;">
+                <div class="better-img-gen-field" style="margin-bottom:10px;">
+                    <label>Name</label>
+                    <input type="text" class="better-img-gen-input" id="better-img-gen-config-name" value="${escapeHtml(name)}">
+                </div>
+                ${withDialect ? `
+                <div class="better-img-gen-field">
+                    <label>Prompt format</label>
+                    <select class="better-img-gen-select" id="better-img-gen-config-dialect">
+                        <option value="tags">Danbooru tags</option>
+                        <option value="prose">Natural language</option>
+                    </select>
+                    <div class="better-img-gen-section-subtitle" style="margin-top:6px;">
+                        Sets the starting mode texts, style prefix and negative prompt. You can edit them all afterwards.
+                    </div>
+                </div>` : ''}
+            </div>
+        `).appendTo('body');
+
+        let result = null;
+        const submit = () => {
+            const value = String($dlg.find('#better-img-gen-config-name').val() || '');
+            const error = validateConfigName(getStoredSettings(), value, exceptId);
+            if (error) {
+                toastr.warning(error);
+                return;
+            }
+            result = { name: value.trim() };
+            if (withDialect) result.dialect = $dlg.find('#better-img-gen-config-dialect').val();
+            $dlg.dialog('close');
+        };
+
+        $dlg.dialog({
+            title,
+            modal: true,
+            width: 380,
+            buttons: [
+                { text: okLabel, click: submit },
+                { text: 'Cancel', click: () => $dlg.dialog('close') },
+            ],
+            close: () => {
+                $dlg.dialog('destroy').remove();
+                resolve(result);
+            },
+        });
+        $dlg.find('#better-img-gen-config-dialect').val(dialect);
+        $dlg.find('#better-img-gen-config-name')
+            .on('keydown', e => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    submit();
+                }
+            })
+            .trigger('focus')
+            .trigger('select');
+    });
+}
+
+function wireGenerationPanel($modal) {
+    // Every field carrying data-draft-key writes to the draft.
+    $modal.on('input change', '[data-draft-key]', function () {
+        const key = this.dataset.draftKey;
+        let value = this.type === 'checkbox' ? this.checked : this.value;
+        if (this.dataset.number !== undefined) value = parseFloat(value) || 0;
+        configDraft[key] = value;
+        if (key === 'dialect') refreshCharactersPanel();
+        updateDraftState();
+    });
+
+    const setWorkflow = (text) => {
+        const editor = document.getElementById('better-img-gen-workflow-editor');
+        if (editor) editor.value = text;
+        configDraft.workflowJson = text;
+        updateDraftState();
+    };
+
+    $modal.on('click', '#better-img-gen-load-workflow', () => {
         const input = document.createElement('input');
         input.type = 'file';
         input.accept = '.json';
         input.addEventListener('change', (e) => {
-            if (e.target.files[0]) {
-                const reader = new FileReader();
-                reader.onload = (ev) => {
-                    const editor = document.getElementById('better-img-gen-workflow-editor');
-                    editor.value = ev.target.result;
-                    getSettings().workflowJson = ev.target.result;
-                    persistSettings();
-                };
-                reader.readAsText(e.target.files[0]);
-            }
+            const file = e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = (ev) => setWorkflow(ev.target.result);
+            reader.readAsText(file);
         });
         input.click();
     });
 
-    // Workflow: Paste from clipboard
-    document.getElementById('better-img-gen-paste-workflow').addEventListener('click', async () => {
+    $modal.on('click', '#better-img-gen-paste-workflow', async () => {
         try {
-            const text = await navigator.clipboard.readText();
-            const editor = document.getElementById('better-img-gen-workflow-editor');
-            editor.value = text;
-            getSettings().workflowJson = text;
-            persistSettings();
+            setWorkflow(await navigator.clipboard.readText());
             toastr.success('Workflow pasted from clipboard.');
         } catch (err) {
             toastr.error('Could not read clipboard: ' + err.message);
         }
     });
 
-    // Workflow: Save to file
-    document.getElementById('better-img-gen-save-workflow').addEventListener('click', () => {
+    $modal.on('click', '#better-img-gen-save-workflow', () => {
         const editor = document.getElementById('better-img-gen-workflow-editor');
         const blob = new Blob([editor.value], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
@@ -2271,157 +2461,199 @@ function openSettingsModal() {
         URL.revokeObjectURL(url);
     });
 
-    // Workflow: Auto-save on edit
-    document.getElementById('better-img-gen-workflow-editor').addEventListener('input', () => {
-        getSettings().workflowJson = document.getElementById('better-img-gen-workflow-editor').value;
-    });
-
     // Placeholder reference: click to insert
-    document.getElementById('better-img-gen-placeholder-ref').addEventListener('click', (e) => {
-        const item = e.target.closest('.better-img-gen-ref-item');
-        if (item) {
-            const placeholder = item.dataset.placeholder;
-            const editor = document.getElementById('better-img-gen-workflow-editor');
-            const start = editor.selectionStart;
-            const end = editor.selectionEnd;
-            editor.value = editor.value.substring(0, start) + placeholder + editor.value.substring(end);
-            editor.selectionStart = editor.selectionEnd = start + placeholder.length;
-            editor.focus();
-            getSettings().workflowJson = editor.value;
+    $modal.on('click', '#better-img-gen-placeholder-ref .better-img-gen-ref-item', function () {
+        const placeholder = this.dataset.placeholder;
+        const editor = document.getElementById('better-img-gen-workflow-editor');
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        editor.value = editor.value.substring(0, start) + placeholder + editor.value.substring(end);
+        editor.selectionStart = editor.selectionEnd = start + placeholder.length;
+        editor.focus();
+        setWorkflow(editor.value);
+    });
+}
+
+function wireModesPanel($modal) {
+    const modeOf = (el) => {
+        const id = $(el).closest('[data-mode-id]').attr('data-mode-id');
+        return configDraft.modes.find(m => m.id === id);
+    };
+    const templateById = (id) => (getStoredSettings().promptTemplates || []).find(t => t.id === id);
+
+    $modal.on('input change', '[data-mode-field]', function () {
+        const mode = modeOf(this);
+        const field = this.dataset.modeField;
+        if (!mode) return;
+        // A fixed mode's name and flags are not editable (its inputs are disabled anyway).
+        if (mode.fixedKey && field !== 'instruction') return;
+        mode[field] = this.type === 'checkbox' ? this.checked : this.value;
+        if (field === 'name') $(this).closest('.better-img-gen-card').find('.better-img-gen-mode-title').text(this.value);
+        updateDraftState();
+    });
+
+    $modal.on('change', '.better-img-gen-mode-load-template', function () {
+        const template = templateById(this.value);
+        this.value = '';
+        const mode = modeOf(this);
+        if (!template || !mode) return;
+        if (mode.instruction.trim() && !confirm(`Replace the text of "${mode.name}" with the "${template.name}" template?`)) return;
+        loadTemplateIntoMode(configDraft, mode.id, template);
+        $(this).closest('.better-img-gen-card').find('[data-mode-field="instruction"]').val(mode.instruction);
+        updateDraftState();
+    });
+
+    $modal.on('click', '#better-img-gen-add-mode', () => {
+        const template = templateById($('#better-img-gen-new-mode-template').val());
+        const mode = addMode(configDraft, template || null);
+        setPanelHtml('modes', buildModesPanel(configDraft));
+        const card = $modal.find(`[data-mode-id="${mode.id}"]`).addClass('expanded');
+        card[0]?.scrollIntoView({ block: 'nearest' });
+        updateDraftState();
+    });
+
+    $modal.on('click', '.better-img-gen-mode-delete', function () {
+        const mode = modeOf(this);
+        if (!mode || !confirm(`Delete the mode "${mode.name}"?`)) return;
+        try {
+            removeMode(configDraft, mode.id);
+            $(this).closest('.better-img-gen-card').remove();
+            updateDraftState();
+        } catch (err) {
+            toastr.error(err.message);
+        }
+    });
+}
+
+function wireLoraPanel($modal) {
+    const redraw = () => {
+        setPanelHtml('lora', buildLoraPanel(configDraft));
+        updateDraftState();
+    };
+
+    $modal.on('click', '#better-img-gen-add-lora-rule', () => {
+        configDraft.loraRules.push({ keywords: '', model: '', replacement: '' });
+        redraw();
+    });
+
+    $modal.on('click', '.better-img-gen-lora-remove', function () {
+        const index = Number($(this).closest('[data-lora-index]').attr('data-lora-index'));
+        configDraft.loraRules.splice(index, 1);
+        redraw();
+    });
+
+    $modal.on('input change', '[data-lora-field]', function () {
+        const index = Number($(this).closest('[data-lora-index]').attr('data-lora-index'));
+        const rule = configDraft.loraRules[index];
+        if (!rule) return;
+        rule[this.dataset.loraField] = this.value;
+        updateDraftState();
+    });
+}
+
+function wireTemplatesPanel($modal) {
+    const s = () => getStoredSettings();
+    const templateOf = (el) => {
+        const id = $(el).closest('[data-template-id]').attr('data-template-id');
+        return s().promptTemplates.find(t => t.id === id);
+    };
+    const redraw = () => {
+        setPanelHtml('templates', buildTemplatesPanel());
+        refreshModeTemplateOptions();
+    };
+
+    // Saves instantly: every keystroke is kept.
+    $modal.on('input', '[data-template-field]', function () {
+        const template = templateOf(this);
+        if (!template) return;
+        template[this.dataset.templateField] = this.value;
+        persistSettings();
+        if (this.dataset.templateField === 'name') {
+            $(this).closest('.better-img-gen-card').find('.better-img-gen-template-title').text(this.value);
+            refreshModeTemplateOptions();
         }
     });
 
-    // Generation Settings: auto-save on change
-    setupAutoSaveInput('better-img-gen-comfyui-url', 'comfyuiUrl');
-    setupAutoSaveInput('better-img-gen-steps', 'steps', Number);
-    setupAutoSaveInput('better-img-gen-cfg', 'cfgScale', Number);
-    setupAutoSaveInput('better-img-gen-width', 'width', Number);
-    setupAutoSaveInput('better-img-gen-height', 'height', Number);
-    setupAutoSaveInput('better-img-gen-denoising', 'denoisingStrength', Number);
-    setupAutoSaveInput('better-img-gen-seed', 'seed', Number);
-    setupAutoSaveInput('better-img-gen-clip-skip', 'clipSkip', Number);
-    setupAutoSaveSelect('better-img-gen-model', 'model');
-    setupAutoSaveSelect('better-img-gen-vae', 'vae');
-    setupAutoSaveSelect('better-img-gen-sampler', 'sampler');
-    setupAutoSaveSelect('better-img-gen-scheduler', 'scheduler');
-    setupAutoSaveTextarea('better-img-gen-style-prefix', 'stylePrefix');
-    setupAutoSaveTextarea('better-img-gen-negative-prompt', 'negativePrompt');
-    setupAutoSaveCheckbox('better-img-gen-edit-before-gen', 'editBeforeGenerate');
-
-    // Character tag gen prompt: auto-save
-    document.getElementById('better-img-gen-char-tag-gen-prompt').addEventListener('input', () => {
-        getSettings().characterTagGenPrompt = document.getElementById('better-img-gen-char-tag-gen-prompt').value;
+    // A blank name is put back once the user leaves the field.
+    $modal.on('change', '[data-template-field="name"]', function () {
+        const template = templateOf(this);
+        if (!template || this.value.trim()) return;
+        this.value = template.name = 'Untitled';
         persistSettings();
+        $(this).closest('.better-img-gen-card').find('.better-img-gen-template-title').text(this.value);
+        refreshModeTemplateOptions();
     });
 
-    // Prompts: expandable cards
-    $(`#${modalId}`).on('click', '.better-img-gen-card-header', function () {
-        $(this).closest('.better-img-gen-card').toggleClass('expanded');
-    });
-
-    // Prompts: New Template
-    document.getElementById('better-img-gen-new-template').addEventListener('click', () => {
-        const s = getSettings();
-        s.promptTemplates.push({ name: 'New Template', instruction: '' });
+    $modal.on('click', '#better-img-gen-new-template', () => {
+        const templates = s().promptTemplates;
+        templates.push({
+            id: makeId('tpl'),
+            name: uniqueName('New Template', templates.map(t => t.name)),
+            instruction: '',
+        });
         persistSettings();
-        // Refresh the prompts panel
-        const panel = document.getElementById('better-img-gen-panel-prompts');
-        panel.innerHTML = buildPromptsPanel();
-        wirePromptsPanelEvents(modalId);
+        redraw();
+        $modal.find('#better-img-gen-panel-templates .better-img-gen-card').last().addClass('expanded');
     });
 
-    // Prompts: Save and Delete (delegated)
-    wirePromptsPanelEvents(modalId);
-
-    // LoRA: Wire events (delegated)
-    wireLoraPanelEvents();
-
-    // Characters: wire tag operations (delegated)
-    wireCharacterPanelEvents();
+    $modal.on('click', '.better-img-gen-template-delete', function () {
+        const template = templateOf(this);
+        if (!template || template.locked) return;
+        if (!confirm(`Delete the template "${template.name}"? Modes that copied its text keep their copy.`)) return;
+        s().promptTemplates = s().promptTemplates.filter(t => t.id !== template.id);
+        persistSettings();
+        redraw();
+    });
 }
 
-function wirePromptsPanelEvents(modalId) {
-    // Template Save buttons
-    $(`#${modalId}`).off('click', '.better-img-gen-template-save').on('click', '.better-img-gen-template-save', function () {
-        const card = $(this).closest('.better-img-gen-card');
-        const index = parseInt(card.data('template-index'));
-        const name = card.find('.better-img-gen-template-name').val().trim();
-        const instruction = card.find('.better-img-gen-template-instruction').val().trim();
-        if (!name) { toastr.warning('Template name is required.'); return; }
-        savePromptTemplate(index, { name, instruction });
-        toastr.success('Template saved.');
+function wireServerPanel($modal) {
+    $modal.on('input', '#better-img-gen-comfyui-url', function () {
+        getStoredSettings().comfyuiUrl = this.value.trim();
+        persistSettings();
     });
 
-    // Template Delete buttons
-    $(`#${modalId}`).off('click', '.better-img-gen-template-delete').on('click', '.better-img-gen-template-delete', function () {
-        const card = $(this).closest('.better-img-gen-card');
-        const index = parseInt(card.data('template-index'));
-        if (confirm('Delete this template?')) {
-            if (deletePromptTemplate(index)) {
-                const panel = document.getElementById('better-img-gen-panel-prompts');
-                panel.innerHTML = buildPromptsPanel();
-                wirePromptsPanelEvents(modalId);
+    $modal.on('change', '#better-img-gen-edit-before-gen', function () {
+        getStoredSettings().editBeforeGenerate = this.checked;
+        persistSettings();
+    });
+
+    $modal.on('click', '#better-img-gen-test-connection', async function () {
+        const btn = this;
+        const url = String($('#better-img-gen-comfyui-url').val() || '').trim();
+        if (!url) {
+            toastr.warning('Please enter a ComfyUI URL.');
+            return;
+        }
+        getStoredSettings().comfyuiUrl = url;
+
+        btn.disabled = true;
+        btn.textContent = 'Testing...';
+        try {
+            const result = await testConnection(url);
+            if (result.success) {
+                toastr.success('Connection successful! Cached ' + result.data.cachedModels.length + ' models, ' + result.data.cachedLoRAs.length + ' LoRAs.');
+                // The server lists changed: redraw the dropdowns that use them, from the draft.
+                if (configDraft) {
+                    setPanelHtml('generation', buildGenerationPanel(configDraft));
+                    setPanelHtml('lora', buildLoraPanel(configDraft));
+                    updateDraftState();
+                }
+            } else {
+                toastr.error('Connection failed: ' + result.error);
             }
+        } finally {
+            btn.disabled = false;
+            btn.textContent = 'Test Connection';
         }
     });
 }
 
-function wireLoraPanelEvents() {
-    // LoRA: Add rule
-    const addBtn = document.getElementById('better-img-gen-add-lora-rule');
-    if (addBtn) {
-        addBtn.addEventListener('click', () => {
-            const s = getSettings();
-            s.loraRules.push({ keywords: '', model: '', replacement: '' });
-            persistSettings();
-            const panel = document.getElementById('better-img-gen-panel-lora');
-            panel.innerHTML = buildLoraPanel();
-            wireLoraPanelEvents();
-        });
-    }
-
-    // LoRA: Remove rule
-    document.querySelectorAll('.better-img-gen-lora-remove').forEach(btn => {
-        btn.addEventListener('click', function () {
-            const row = this.closest('.better-img-gen-inline-row');
-            const index = parseInt(row.dataset.loraIndex);
-            const s = getSettings();
-            s.loraRules.splice(index, 1);
-            persistSettings();
-            const panel = document.getElementById('better-img-gen-panel-lora');
-            panel.innerHTML = buildLoraPanel();
-            wireLoraPanelEvents();
-        });
-    });
-
-    // LoRA: Auto-save field changes
-    document.querySelectorAll('.better-img-gen-lora-keywords').forEach((el, i) => {
-        el.addEventListener('input', () => {
-            const s = getSettings();
-            if (s.loraRules[i]) s.loraRules[i].keywords = el.value;
-            persistSettings();
-        });
-    });
-    document.querySelectorAll('.better-img-gen-lora-model').forEach((el, i) => {
-        el.addEventListener('change', () => {
-            const s = getSettings();
-            if (s.loraRules[i]) s.loraRules[i].model = el.value;
-            persistSettings();
-        });
-    });
-    document.querySelectorAll('.better-img-gen-lora-replacement').forEach((el, i) => {
-        el.addEventListener('input', () => {
-            const s = getSettings();
-            if (s.loraRules[i]) s.loraRules[i].replacement = el.value;
-            persistSettings();
-        });
-    });
-}
+// ── Characters panel (universal) ──────────────────────────
 
 /**
- * Re-render the characters panel from current settings, if it is on screen.
- * The panel is built from Object.keys(characterTags), so any write to that map
- * leaves the rendered list stale until this runs.
+ * Re-render the characters panel, if it is on screen. Its card list comes from
+ * Object.keys(characterTags), so any write to that map leaves it stale until
+ * this runs. Its handlers are bound directly, so they are bound again here.
  */
 function refreshCharactersPanel() {
     const panel = document.getElementById('better-img-gen-panel-characters');
@@ -2431,6 +2663,12 @@ function refreshCharactersPanel() {
 }
 
 function wireCharacterPanelEvents() {
+    // Tag generation prompt: saves instantly
+    const genPrompt = document.getElementById('better-img-gen-char-tag-gen-prompt');
+    if (genPrompt) {
+        genPrompt.addEventListener('input', () => saveCharacterTagGenPrompt(genPrompt.value));
+    }
+
     // Character: Save Tags
     document.querySelectorAll('.better-img-gen-char-tags-save').forEach(btn => {
         btn.addEventListener('click', function () {
@@ -2456,7 +2694,6 @@ function wireCharacterPanelEvents() {
         btn.addEventListener('click', function () {
             const card = this.closest('.better-img-gen-card');
             const name = card.dataset.charName;
-            // Trigger the tag generation dialog pre-filled
             const existingDialog = document.getElementById('better-img-gen-tag-dialog');
             if (existingDialog) $(existingDialog).dialog('destroy').remove();
             openTagGenerationDialog(name);
@@ -2477,70 +2714,19 @@ function wireCharacterPanelEvents() {
     });
 }
 
-function refreshSettingsDropdowns() {
-    const s = getSettings();
-    const modelSelect = document.getElementById('better-img-gen-model');
-    if (modelSelect) {
-        const current = modelSelect.value;
-        modelSelect.innerHTML = '<option value="">\u2014 Select \u2014</option>' + getOptions(s.cachedModels, current);
-        modelSelect.value = current || '';
-    }
-    const vaeSelect = document.getElementById('better-img-gen-vae');
-    if (vaeSelect) {
-        const current = vaeSelect.value;
-        vaeSelect.innerHTML = '<option value="">\u2014 None \u2014</option>' + getOptions(s.cachedVAEs, current);
-        vaeSelect.value = current || '';
-    }
-    const samplerSelect = document.getElementById('better-img-gen-sampler');
-    if (samplerSelect) {
-        const current = samplerSelect.value;
-        samplerSelect.innerHTML = '<option value="">\u2014 Default \u2014</option>' + getOptions(s.cachedSamplers, current);
-        samplerSelect.value = current || '';
-    }
-    const schedulerSelect = document.getElementById('better-img-gen-scheduler');
-    if (schedulerSelect) {
-        const current = schedulerSelect.value;
-        schedulerSelect.innerHTML = '<option value="">\u2014 Default \u2014</option>' + getOptions(s.cachedSchedulers, current);
-        schedulerSelect.value = current || '';
-    }
-}
-
-function setupAutoSaveInput(id, key, transform) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.addEventListener('input', () => {
-        let val = el.value;
-        if (transform === Number) val = parseFloat(val) || 0;
-        getSettings()[key] = val;
-        persistSettings();
+/** Keep the template dropdowns in the Modes panel in step with the library. */
+function refreshModeTemplateOptions() {
+    const options = templateOptionsHtml();
+    document.querySelectorAll(`#${MODAL_ID} .better-img-gen-mode-load-template`).forEach(select => {
+        select.innerHTML = '<option value="">Load text from template…</option>' + options;
     });
-}
-
-function setupAutoSaveSelect(id, key) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.addEventListener('change', () => {
-        getSettings()[key] = el.value;
-        persistSettings();
-    });
-}
-
-function setupAutoSaveTextarea(id, key) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.addEventListener('input', () => {
-        getSettings()[key] = el.value;
-        persistSettings();
-    });
-}
-
-function setupAutoSaveCheckbox(id, key) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.addEventListener('change', () => {
-        getSettings()[key] = el.checked;
-        persistSettings();
-    });
+    const newMode = document.getElementById('better-img-gen-new-mode-template');
+    if (newMode) {
+        const current = newMode.value;
+        newMode.innerHTML = '<option value="">Blank</option>' + options;
+        newMode.value = current;
+        if (newMode.value !== current) newMode.value = '';
+    }
 }
 
 // ── Panel Builders ─────────────────────────────────────────
@@ -2551,15 +2737,67 @@ const PLACEHOLDERS = [
     '%width%', '%height%', '%denoising_strength%', '%clip_skip%',
 ];
 
-function buildMainConfigPanel() {
-    const s = getSettings();
+/** Panel title with its save-regime badge and a one-line explanation. */
+function panelHeader(icon, title, regime) {
+    const draft = regime === 'draft';
     return `
+        <div class="better-img-gen-panel-header">
+            <span class="better-img-gen-panel-title">${icon} ${title}</span>
+            <span class="better-img-gen-regime ${draft ? 'draft' : 'live'}">${draft ? 'Draft' : 'Saves instantly'}</span>
+        </div>
+        <div class="better-img-gen-section-subtitle better-img-gen-regime-hint">${draft
+            ? 'Belongs to this config. Generation uses the saved values until you press Save.'
+            : 'Shared by every config. Kept the moment you change it; Revert does not touch it.'}</div>
+    `;
+}
+
+/** A dropdown of server-listed items that always keeps the stored value (Q21). */
+function serverSelectHtml(items, value, emptyLabel, attrs) {
+    const options = serverOptions(items, value).map(o =>
+        `<option value="${escapeHtml(o.value)}"${o.selected ? ' selected' : ''}${o.missing ? ' class="better-img-gen-option-missing"' : ''}>${escapeHtml(o.label)}</option>`,
+    ).join('');
+    return `
+        <select class="better-img-gen-select" ${attrs}>
+            <option value=""${value ? '' : ' selected'}>${emptyLabel}</option>
+            ${options}
+        </select>`;
+}
+
+function templateOptionsHtml() {
+    return (getStoredSettings().promptTemplates || [])
+        .map(t => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`)
+        .join('');
+}
+
+function buildGenerationPanel(c) {
+    const s = getStoredSettings();
+    const number = (label, key, attrs) => `
+        <div class="better-img-gen-field">
+            <label>${label}</label>
+            <input type="number" class="better-img-gen-input" data-draft-key="${key}" data-number
+                   value="${escapeHtml(String(c[key]))}" ${attrs}>
+        </div>`;
+    const select = (label, key, items, emptyLabel) => `
+        <div class="better-img-gen-field">
+            <label>${label}</label>
+            ${serverSelectHtml(items, c[key], emptyLabel, `data-draft-key="${key}"`)}
+        </div>`;
+
+    return `
+        ${panelHeader('⚙', 'Generation', 'draft')}
+
         <div class="better-img-gen-section">
-            <div class="better-img-gen-section-title">🔗 Connection</div>
-            <div class="better-img-gen-connection-row">
-                <input type="text" class="better-img-gen-input" id="better-img-gen-comfyui-url"
-                       value="${escapeHtml(s.comfyuiUrl)}" placeholder="http://127.0.0.1:8188">
-                <button class="better-img-gen-btn" id="better-img-gen-test-connection">Test Connection</button>
+            <div class="better-img-gen-section-title">🗣 Prompt Format</div>
+            <div class="better-img-gen-field" style="max-width:260px;">
+                <select class="better-img-gen-select" data-draft-key="dialect">
+                    <option value="tags"${c.dialect === 'tags' ? ' selected' : ''}>Danbooru tags</option>
+                    <option value="prose"${c.dialect === 'prose' ? ' selected' : ''}>Natural language</option>
+                </select>
+            </div>
+            <div class="better-img-gen-section-subtitle" style="margin-top:6px;">
+                Danbooru tags: each [[Name]] the LLM writes is replaced with that character's stored tags.
+                Natural language: no stored tags are added. Changing this does not rewrite the mode texts,
+                style prefix or negative prompt.
             </div>
         </div>
 
@@ -2571,8 +2809,8 @@ function buildMainConfigPanel() {
                 <button class="better-img-gen-btn" id="better-img-gen-paste-workflow">📋 Paste</button>
                 <button class="better-img-gen-btn" id="better-img-gen-save-workflow">💾 Save to File</button>
             </div>
-            <textarea class="better-img-gen-textarea" id="better-img-gen-workflow-editor"
-                      rows="8" placeholder='Paste or load workflow JSON here...'>${escapeHtml(s.workflowJson)}</textarea>
+            <textarea class="better-img-gen-textarea" id="better-img-gen-workflow-editor" data-draft-key="workflowJson"
+                      rows="8" placeholder='Paste or load workflow JSON here...'>${escapeHtml(c.workflowJson)}</textarea>
             <div class="better-img-gen-section-subtitle" style="margin-top:4px;">Available placeholders (click to insert):</div>
             <div class="better-img-gen-ref-panel" id="better-img-gen-placeholder-ref">
                 ${PLACEHOLDERS.map(p => `<div class="better-img-gen-ref-item" data-placeholder="${p}"><code>${p}</code></div>`).join('')}
@@ -2582,69 +2820,17 @@ function buildMainConfigPanel() {
         <div class="better-img-gen-section">
             <div class="better-img-gen-section-title">⚙ Generation Settings</div>
             <div class="better-img-gen-settings-grid">
-                <div class="better-img-gen-field">
-                    <label>Model</label>
-                    <select class="better-img-gen-select" id="better-img-gen-model">
-                        <option value="">— Select —</option>
-                        ${getOptions(s.cachedModels, s.model)}
-                    </select>
-                </div>
-                <div class="better-img-gen-field">
-                    <label>VAE</label>
-                    <select class="better-img-gen-select" id="better-img-gen-vae">
-                        <option value="">— None —</option>
-                        ${getOptions(s.cachedVAEs, s.vae)}
-                    </select>
-                </div>
-                <div class="better-img-gen-field">
-                    <label>Sampler</label>
-                    <select class="better-img-gen-select" id="better-img-gen-sampler">
-                        <option value="">— Default —</option>
-                        ${getOptions(s.cachedSamplers, s.sampler)}
-                    </select>
-                </div>
-                <div class="better-img-gen-field">
-                    <label>Scheduler</label>
-                    <select class="better-img-gen-select" id="better-img-gen-scheduler">
-                        <option value="">— Default —</option>
-                        ${getOptions(s.cachedSchedulers, s.scheduler)}
-                    </select>
-                </div>
-                <div class="better-img-gen-field">
-                    <label>Steps</label>
-                    <input type="number" class="better-img-gen-input" id="better-img-gen-steps"
-                           value="${s.steps}" min="1" max="150">
-                </div>
-                <div class="better-img-gen-field">
-                    <label>CFG Scale</label>
-                    <input type="number" class="better-img-gen-input" id="better-img-gen-cfg"
-                           value="${s.cfgScale}" min="1" max="30" step="0.5">
-                </div>
-                <div class="better-img-gen-field">
-                    <label>Width</label>
-                    <input type="number" class="better-img-gen-input" id="better-img-gen-width"
-                           value="${s.width}" min="64" max="2048" step="64">
-                </div>
-                <div class="better-img-gen-field">
-                    <label>Height</label>
-                    <input type="number" class="better-img-gen-input" id="better-img-gen-height"
-                           value="${s.height}" min="64" max="2048" step="64">
-                </div>
-                <div class="better-img-gen-field">
-                    <label>Denoising Strength</label>
-                    <input type="number" class="better-img-gen-input" id="better-img-gen-denoising"
-                           value="${s.denoisingStrength}" min="0" max="1" step="0.05">
-                </div>
-                <div class="better-img-gen-field">
-                    <label>Seed (-1 = random)</label>
-                    <input type="number" class="better-img-gen-input" id="better-img-gen-seed"
-                           value="${s.seed}" min="-1" max="2147483647">
-                </div>
-                <div class="better-img-gen-field">
-                    <label>CLIP Skip</label>
-                    <input type="number" class="better-img-gen-input" id="better-img-gen-clip-skip"
-                           value="${s.clipSkip}" min="1" max="12">
-                </div>
+                ${select('Model', 'model', s.cachedModels, '— Select —')}
+                ${select('VAE', 'vae', s.cachedVAEs, '— None —')}
+                ${select('Sampler', 'sampler', s.cachedSamplers, '— Default —')}
+                ${select('Scheduler', 'scheduler', s.cachedSchedulers, '— Default —')}
+                ${number('Steps', 'steps', 'min="1" max="150"')}
+                ${number('CFG Scale', 'cfgScale', 'min="1" max="30" step="0.5"')}
+                ${number('Width', 'width', 'min="64" max="2048" step="64"')}
+                ${number('Height', 'height', 'min="64" max="2048" step="64"')}
+                ${number('Denoising Strength', 'denoisingStrength', 'min="0" max="1" step="0.05"')}
+                ${number('Seed (-1 = random)', 'seed', 'min="-1" max="2147483647"')}
+                ${number('CLIP Skip', 'clipSkip', 'min="1" max="12"')}
             </div>
         </div>
 
@@ -2652,94 +2838,158 @@ function buildMainConfigPanel() {
             <div class="better-img-gen-section-title">✏ Prompt Modifiers</div>
             <div class="better-img-gen-field" style="margin-bottom:8px;">
                 <label>Style Prefix (prepended to every positive prompt)</label>
-                <textarea class="better-img-gen-textarea" id="better-img-gen-style-prefix" rows="2">${escapeHtml(s.stylePrefix)}</textarea>
+                <textarea class="better-img-gen-textarea" data-draft-key="stylePrefix" rows="2">${escapeHtml(c.stylePrefix)}</textarea>
             </div>
-            <div class="better-img-gen-field" style="margin-bottom:8px;">
-                <label>Global Negative Prompt</label>
-                <textarea class="better-img-gen-textarea" id="better-img-gen-negative-prompt" rows="2">${escapeHtml(s.negativePrompt)}</textarea>
+            <div class="better-img-gen-field">
+                <label>Negative Prompt</label>
+                <textarea class="better-img-gen-textarea" data-draft-key="negativePrompt" rows="2">${escapeHtml(c.negativePrompt)}</textarea>
             </div>
-            <label class="better-img-gen-checkbox">
-                <input type="checkbox" id="better-img-gen-edit-before-gen" ${s.editBeforeGenerate ? 'checked' : ''}>
-                Edit prompts before generation (shows confirmation dialog)
-            </label>
         </div>
     `;
 }
 
-function buildPromptsPanel() {
-    const s = getSettings();
-    const templates = s.promptTemplates || [];
-    let cardsHtml = templates.map((t, i) => `
-        <div class="better-img-gen-card" data-template-index="${i}">
+function buildModesPanel(c) {
+    const templateOptions = templateOptionsHtml();
+    const flag = (mode, field, label) => `
+        <label class="better-img-gen-checkbox">
+            <input type="checkbox" data-mode-field="${field}"${mode[field] ? ' checked' : ''}${mode.fixedKey ? ' disabled' : ''}>
+            ${label}
+        </label>`;
+
+    const cards = c.modes.map(m => `
+        <div class="better-img-gen-card" data-mode-id="${escapeHtml(m.id)}">
             <div class="better-img-gen-card-header">
-                <span class="better-img-gen-card-title">${escapeHtml(t.name)}${t.locked ? ' <span class="better-img-gen-badge" style="font-size:9px;opacity:0.7;">(standard)</span>' : ''}</span>
+                <span class="better-img-gen-card-title">
+                    <span class="better-img-gen-mode-title">${escapeHtml(m.name)}</span>
+                    ${m.fixedKey ? '<span class="better-img-gen-badge">fixed</span>' : ''}
+                </span>
                 <span class="better-img-gen-card-toggle">▶</span>
             </div>
             <div class="better-img-gen-card-body">
+                ${m.fixedKey ? '' : `
                 <div class="better-img-gen-field" style="margin-bottom:8px;">
-                    <label>Template Name</label>
-                    <input type="text" class="better-img-gen-input better-img-gen-template-name"
-                           value="${escapeHtml(t.name)}" placeholder="Template name">
-                </div>
+                    <label>Mode Name</label>
+                    <input type="text" class="better-img-gen-input" data-mode-field="name" value="${escapeHtml(m.name)}">
+                </div>`}
                 <div class="better-img-gen-field" style="margin-bottom:8px;">
                     <label>LLM Instruction</label>
-                    <textarea class="better-img-gen-textarea better-img-gen-template-instruction" rows="4"
-                              placeholder="Enter LLM instruction for prompt generation...">${escapeHtml(t.instruction)}</textarea>
+                    <textarea class="better-img-gen-textarea" data-mode-field="instruction" rows="6"
+                              placeholder="Enter the LLM instruction for this mode...">${escapeHtml(m.instruction)}</textarea>
                 </div>
-                <div style="display:flex;gap:8px;">
-                    <button class="better-img-gen-btn better-img-gen-btn-primary better-img-gen-template-save">Save</button>
-                    ${t.locked ? '' : '<button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-template-delete">Delete</button>'}
+                <div class="better-img-gen-mode-flags">
+                    ${flag(m, 'needsCharacter', 'Asks for a character name')}
+                    ${flag(m, 'needsFreeText', 'Asks for a prompt')}
+                    ${flag(m, 'usesChatContext', 'Sends the chat')}
+                </div>
+                <div class="better-img-gen-mode-actions">
+                    <select class="better-img-gen-select better-img-gen-mode-load-template">
+                        <option value="">Load text from template…</option>
+                        ${templateOptions}
+                    </select>
+                    ${m.fixedKey ? '' : '<button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-mode-delete">Delete</button>'}
                 </div>
             </div>
         </div>
     `).join('');
 
     return `
+        ${panelHeader('💬', 'Modes', 'draft')}
         <div class="better-img-gen-section">
-            <div class="better-img-gen-section-title">💬 Prompt Templates</div>
-            <div class="better-img-gen-section-subtitle">Templates convert chat context into Stable Diffusion prompts via the active LLM.</div>
-            <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-new-template" style="margin-bottom:8px;">+ New Template</button>
-            <div id="better-img-gen-template-list">
-                ${cardsHtml || '<p style="color:#8a7a60;">No templates yet. Click "New Template" to create one.</p>'}
+            <div class="better-img-gen-section-subtitle">
+                The generate dialog lists these modes. The four fixed modes are in every config; add your own below.
+                [[prompt]] is replaced by the text typed in the dialog and [[CharacterName]] by the character name.
+                ${c.dialect === 'tags' ? 'Ask the LLM to write each character as [[Name]] so their stored tags are added.' : ''}
+            </div>
+            <div id="better-img-gen-mode-list">${cards}</div>
+            <div class="better-img-gen-mode-actions">
+                <select class="better-img-gen-select" id="better-img-gen-new-mode-template">
+                    <option value="">Blank</option>
+                    ${templateOptions}
+                </select>
+                <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-mode">+ New Mode</button>
             </div>
         </div>
     `;
 }
 
-function buildLoraPanel() {
-    const s = getSettings();
-    const rules = s.loraRules || [];
-    let rowsHtml = rules.map((rule, i) => `
+function buildLoraPanel(c) {
+    const s = getStoredSettings();
+    const rows = (c.loraRules || []).map((rule, i) => `
         <div class="better-img-gen-inline-row" data-lora-index="${i}">
-            <input type="text" class="better-img-gen-input better-img-gen-lora-keywords"
-                   value="${escapeHtml(rule.keywords)}" placeholder="keyword1, keyword2">
-            <select class="better-img-gen-select better-img-gen-lora-model">
-                <option value="">— Select LoRA —</option>
-                ${getOptions(s.cachedLoRAs, rule.model)}
-            </select>
-            <input type="text" class="better-img-gen-input better-img-gen-lora-replacement"
+            <input type="text" class="better-img-gen-input" data-lora-field="keywords"
+                   value="${escapeHtml(rule.keywords || '')}" placeholder="keyword1, keyword2">
+            ${serverSelectHtml(s.cachedLoRAs, rule.model, '— Select LoRA —', 'data-lora-field="model"')}
+            <input type="text" class="better-img-gen-input" data-lora-field="replacement"
                    value="${escapeHtml(rule.replacement || '')}" placeholder="Replacement text (optional)">
             <button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-lora-remove">✕</button>
         </div>
     `).join('');
 
     return `
+        ${panelHeader('🎨', 'LoRA Rules', 'draft')}
         <div class="better-img-gen-section">
-            <div class="better-img-gen-section-title">🎨 LoRA Auto-Loading Rules</div>
             <div class="better-img-gen-section-subtitle">When prompt keywords match, the corresponding LoRA is automatically injected into the workflow.</div>
             <div id="better-img-gen-lora-list">
-                ${rowsHtml || '<p style="color:#8a7a60;">No LoRA rules yet. Click "+ Add LoRA Rule" to create one.</p>'}
+                ${rows || '<p style="color:#8a7a60;">No LoRA rules yet. Click "+ Add LoRA Rule" to create one.</p>'}
             </div>
             <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-lora-rule">+ Add LoRA Rule</button>
         </div>
     `;
 }
 
+function buildTemplatesPanel() {
+    const templates = getStoredSettings().promptTemplates || [];
+    const cards = templates.map(t => `
+        <div class="better-img-gen-card" data-template-id="${escapeHtml(t.id)}">
+            <div class="better-img-gen-card-header">
+                <span class="better-img-gen-card-title">
+                    <span class="better-img-gen-template-title">${escapeHtml(t.name)}</span>
+                    ${t.locked ? '<span class="better-img-gen-badge">standard</span>' : ''}
+                </span>
+                <span class="better-img-gen-card-toggle">▶</span>
+            </div>
+            <div class="better-img-gen-card-body">
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>Template Name</label>
+                    <input type="text" class="better-img-gen-input" data-template-field="name"
+                           value="${escapeHtml(t.name)}" placeholder="Template name">
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>LLM Instruction</label>
+                    <textarea class="better-img-gen-textarea" data-template-field="instruction" rows="4"
+                              placeholder="Enter LLM instruction for prompt generation...">${escapeHtml(t.instruction)}</textarea>
+                </div>
+                ${t.locked ? '' : '<button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-template-delete">Delete</button>'}
+            </div>
+        </div>
+    `).join('');
+
+    return `
+        ${panelHeader('📋', 'Templates', 'live')}
+        <div class="better-img-gen-section">
+            <div class="better-img-gen-section-subtitle">
+                A library of instructions to start modes from. Loading a template into a mode copies its text;
+                editing the template later does not change that mode.
+            </div>
+            <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-new-template" style="margin-bottom:8px;">+ New Template</button>
+            <div id="better-img-gen-template-list">
+                ${cards || '<p style="color:#8a7a60;">No templates yet. Click "New Template" to create one.</p>'}
+            </div>
+        </div>
+    `;
+}
+
 function buildCharactersPanel() {
-    const s = getSettings();
+    const s = getStoredSettings();
     const charTags = s.characterTags || {};
-    const charNames = Object.keys(charTags);
-    let charCardsHtml = charNames.map(name => `
+    const dialect = (configDraft || savedActiveConfig())?.dialect;
+    const proseNote = dialect === 'prose' ? `
+        <div class="better-img-gen-notice">
+            This config uses natural-language prompts, so stored tags are not added to its images.
+            Configs set to Danbooru tags use them.
+        </div>` : '';
+
+    const cards = Object.keys(charTags).map(name => `
         <div class="better-img-gen-card" data-char-name="${escapeHtml(name)}">
             <div class="better-img-gen-card-header">
                 <span class="better-img-gen-card-title">${escapeHtml(name)}</span>
@@ -2764,6 +3014,8 @@ function buildCharactersPanel() {
     `).join('');
 
     return `
+        ${panelHeader('👤', 'Characters', 'live')}
+        ${proseNote}
         <div class="better-img-gen-section">
             <div class="better-img-gen-section-title">🤖 Character Tag Gen Prompt</div>
             <div class="better-img-gen-section-subtitle">LLM instruction used when auto-generating SD tags for a character.</div>
@@ -2771,21 +3023,37 @@ function buildCharactersPanel() {
         </div>
         <div class="better-img-gen-section">
             <div class="better-img-gen-section-title">👤 Character SD Tags</div>
-            <div class="better-img-gen-section-subtitle">Per-character Stable Diffusion tags stored in extension storage.</div>
+            <div class="better-img-gen-section-subtitle">Per-character Stable Diffusion tags, swapped in for [[Name]] by Danbooru-tag configs.</div>
             <div id="better-img-gen-char-list">
-                ${charCardsHtml || '<p style="color:#8a7a60;">No characters with stored tags yet. Tags will appear here when you add them.</p>'}
+                ${cards || '<p style="color:#8a7a60;">No characters with stored tags yet. Tags will appear here when you add them.</p>'}
             </div>
         </div>
     `;
 }
 
-function getOptions(items, selected) {
-    if (!items || !items.length) return '';
-    return items.map(item => {
-        const val = typeof item === 'string' ? item : (item.name || item);
-        const sel = val === selected ? 'selected' : '';
-        return `<option value="${escapeHtml(val)}" ${sel}>${escapeHtml(val)}</option>`;
-    }).join('');
+function buildServerPanel() {
+    const s = getStoredSettings();
+    return `
+        ${panelHeader('🔌', 'Server', 'live')}
+        <div class="better-img-gen-section">
+            <div class="better-img-gen-section-title">🔗 ComfyUI Connection</div>
+            <div class="better-img-gen-connection-row">
+                <input type="text" class="better-img-gen-input" id="better-img-gen-comfyui-url"
+                       value="${escapeHtml(s.comfyuiUrl)}" placeholder="http://127.0.0.1:8188">
+                <button class="better-img-gen-btn" id="better-img-gen-test-connection">Test Connection</button>
+            </div>
+            <div class="better-img-gen-section-subtitle" style="margin-top:6px;">
+                Test Connection refreshes the lists of models, VAEs, samplers, schedulers and LoRAs.
+            </div>
+        </div>
+        <div class="better-img-gen-section">
+            <div class="better-img-gen-section-title">⚙ Behaviour</div>
+            <label class="better-img-gen-checkbox">
+                <input type="checkbox" id="better-img-gen-edit-before-gen" ${s.editBeforeGenerate ? 'checked' : ''}>
+                Edit prompts before generation (shows confirmation dialog)
+            </label>
+        </div>
+    `;
 }
 
 function escapeHtml(str) {
