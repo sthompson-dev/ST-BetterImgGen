@@ -6,7 +6,6 @@
 
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
-import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { normalizeSettings, createSettingsView, getActiveConfig, makeId } from './settings-model.js';
 import {
     createDraft, dirtyPanels, isDirty, validateDraft, commitDraft,
@@ -20,8 +19,6 @@ console.log('[BetterImgGen] generateQuietPrompt imported:', typeof generateQuiet
 if (typeof generateQuietPrompt !== 'function') {
     console.error('[BetterImgGen] generateQuietPrompt is NOT a function — LLM calls will fail');
 }
-import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
-import { ARGUMENT_TYPE, SlashCommandArgument } from '../../../slash-commands/SlashCommandArgument.js';
 
 // ── Build stamp ───────────────────────────────────────────
 // Logged at module scope, before any other work, so the browser console shows
@@ -107,7 +104,6 @@ jQuery(async () => {
         toastr?.error?.('Better Image Generation: settings failed to load. Check console for details.');
     }
 
-    initStep('slash command registration', registerSlashCommands);
     initStep('event listener registration', registerEventListeners);
 
     console.log('[BetterImgGen] Extension initialized');
@@ -336,45 +332,6 @@ function showWandMenuDialog() {
         dlg.dialog('close');
         showGenerateImageDialog();
     });
-}
-
-// ── Slash Commands ────────────────────────────────────────
-
-function registerSlashCommands() {
-    SlashCommandParser.addCommandObject(
-        SlashCommand.fromProps({
-            name: 'bimg',
-            callback: (namedArgs, unnamedArgs) => {
-                const mode = (typeof unnamedArgs === 'string' && unnamedArgs.trim()) ? unnamedArgs.trim() : 'Scene';
-                triggerGeneration(mode);
-                return '';
-            },
-            helpString: 'Generate an image using Better Image Generation. <mode> - The generation mode name (e.g., Scene, Portrait).',
-            unnamedArgumentList: [
-                new SlashCommandArgument(
-                    'The generation mode name (e.g., Scene, Portrait)',
-                    ARGUMENT_TYPE.STRING,
-                    false,
-                    false,
-                    'Scene',
-                ),
-            ],
-            returns: 'void',
-        }),
-    );
-
-    SlashCommandParser.addCommandObject(
-        SlashCommand.fromProps({
-            name: 'bimg-character',
-            callback: () => {
-                showGenerateImageDialog();
-                return '';
-            },
-            helpString: 'Open the image generation dialog.',
-            unnamedArgumentList: [],
-            returns: 'void',
-        }),
-    );
 }
 
 // ── Event Listeners ───────────────────────────────────────
@@ -1705,7 +1662,7 @@ let generationHistory = [];
 
 /**
  * Run one mode of the active config end to end. This is the single generation
- * function (Q17): the generate dialog and /bimg both come through here. It
+ * function (Q17): the generate dialog is its only caller. It
  * reads the saved config, never an unsaved draft.
  *
  * @param {string} modeId Stable id of a mode in the active config.
@@ -2024,29 +1981,6 @@ function showGenerateImageDialog(preselectedModeId = '') {
         dlg.dialog('close');
         await generateImage(mode.id, inputs);
     });
-}
-
-// ── Generation Pipeline Wrapper ──────────────────────────
-
-/**
- * /bimg <mode>: look the mode up by name in the active config, defaulting to
- * Current Scene. A mode that needs typed input opens the dialog instead.
- */
-function triggerGeneration(modeName) {
-    const modes = getActiveConfig(getStoredSettings())?.modes || [];
-    const wanted = String(modeName || '').trim().toLowerCase();
-    const mode = (wanted && modes.find(m => m.name.toLowerCase() === wanted))
-        || modes.find(m => m.fixedKey === 'current-scene')
-        || modes[0];
-    if (!mode) {
-        toastr.error('The active config has no modes.');
-        return;
-    }
-    if (mode.needsCharacter || mode.needsFreeText) {
-        showGenerateImageDialog(mode.id);
-        return;
-    }
-    generateImage(mode.id);
 }
 
 // ── Settings Modal (Epic 2) ────────────────────────────────
@@ -3064,42 +2998,6 @@ function escapeHtml(str) {
         .replace(new RegExp('>', 'g'), '&' + 'gt;')
         .replace(new RegExp('"', 'g'), '&' + 'quot;')
         .replace(new RegExp("'", 'g'), '&' + '#39;');
-}
-
-// ── Export/Import ───────────────────────────────────────────
-
-function exportSettings() {
-    const settings = getStoredSettings();
-    // Strip internal _version field so users don't see bookkeeping in their backup.
-    // Import still recognises the file as v2 by its `configs` array.
-    const { _version, ...exportData } = settings;
-    const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'better-img-gen-settings.json';
-    a.click();
-    URL.revokeObjectURL(url);
-    toastr.success('Settings exported.');
-}
-
-function importSettings(file) {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-        try {
-            const imported = JSON.parse(e.target.result);
-            if (!imported || typeof imported !== 'object' || Array.isArray(imported)) {
-                throw new Error('expected a JSON object');
-            }
-            // A v1 backup is migrated exactly as on load.
-            installSettings(imported);
-            persistSettings();
-            toastr.success('Settings imported successfully.');
-        } catch (err) {
-            toastr.error('Invalid settings file: ' + err.message);
-        }
-    };
-    reader.readAsText(file);
 }
 
 // ── Utility Functions ─────────────────────────────────────

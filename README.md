@@ -4,12 +4,13 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 
 ## Features
 
-- **Dedicated Settings Modal** — Sidebar-based configuration with Main Config, Prompts, LoRA Handling, and Characters panels
-- **Prompt Template System** — User-definable LLM instruction templates that convert chat context into SD prompts
+- **Named Configurations** — Keep a full setup per image model (workflow, model, sampler, LoRA rules, prompt format, modes) and switch between them; edits are saved or reverted explicitly
+- **Prompt Formats** — Each config asks the LLM for Danbooru tags or natural-language prompts
+- **Modes and Templates** — Each config has its own modes (Current Scene, Custom, No Context, Portraits, plus your own); a shared template library to start them from
 - **LoRA Auto-Loading** — Automatic LoRA injection triggered by prompt keywords
-- **Per-Character SD Tags** — Store and inject character-specific Stable Diffusion tags
+- **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
-- **Wand Menu & Slash Commands** — `/bimg <mode>` for keyboard-driven generation
+- **Wand Menu** — Generate, configure and manage character tags from the extensions bar
 
 ## Installation
 
@@ -28,6 +29,9 @@ SillyTavern/
 │               └── better-img-gen/     ← copy everything here
 │                   ├── manifest.json
 │                   ├── index.js
+│                   ├── settings-model.js
+│                   ├── config-draft.js
+│                   ├── prompt-pipeline.js
 │                   ├── style.css
 │                   └── templates/
 │                       └── settings.html
@@ -84,20 +88,18 @@ Open the settings modal from the wand icon in the extensions bar, or navigate to
 
 ### First-Time Setup
 
-1. Enter your ComfyUI URL (e.g. `http://127.0.0.1:8188`)
-2. Click **"Test Connection"** to verify the connection
-3. Load a workflow JSON file (File picker or paste)
-4. Configure generation parameters (Model, VAE, Sampler, Steps, etc.)
-5. Set your Style Prefix and Global Negative Prompt
+1. Under **Server**, enter your ComfyUI URL (e.g. `http://127.0.0.1:8188`) and click **"Test Connection"**
+2. Under **Generation**, pick the prompt format, load a workflow JSON file (file picker or paste) and set the model, sampler, steps and so on
+3. Set your Style Prefix and Negative Prompt
+4. Click **Save** in the config bar
+
+Existing settings are moved into a config named `Default` the first time this version loads.
+Use **New** or **Duplicate** in the config bar to set up another model, and the dropdown to switch.
 
 ## Usage
 
-```
-/bimg Scene     — Generate an image of the current scene
-/bimg Portrait  — Generate a character portrait
-```
-
-Generation can also be triggered from the wand menu in the extensions bar.
+Open the wand menu in the extensions bar and choose **Generate Image**. Pick a mode of the active config;
+Portraits asks for a character name, Custom and No Context ask for a description.
 
 ## Development
 
@@ -106,7 +108,11 @@ Files are structured for direct use in SillyTavern's third-party extension syste
 ```
 better-img-gen/
 ├── manifest.json                — Extension manifest
-├── index.js                     — Main extension logic
+├── index.js                     — Main extension logic and UI
+├── settings-model.js            — Settings shape, configs, v1 migration
+├── config-draft.js              — Settings modal draft and config actions
+├── prompt-pipeline.js           — Prompt replacement passes
+├── tests/                       — node --test tests/<file>.test.js
 ├── style.css                    — UI styles
 ├── st-betterimgen.cjs           — ST server plugin (ComfyUI proxy)
 ├── templates/
