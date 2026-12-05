@@ -1,0 +1,193 @@
+// Run with: node --test tests/settings-model.test.js
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    normalizeSettings, createSettingsView, getActiveConfig, createConfig,
+    PER_CONFIG_KEYS, FIXED_MODES, SETTINGS_VERSION,
+} from '../settings-model.js';
+
+/** A v1 store as it looks after real use: tuned values, an edited and an extra template. */
+function v1Fixture() {
+    return {
+        _version: 1,
+        comfyuiUrl: 'http://127.0.0.1:8188',
+        workflowJson: '{"3":{"inputs":{"text":"%prompt%"}}}',
+        model: 'ponyDiffusionV6XL.safetensors',
+        vae: 'sdxl_vae.safetensors',
+        sampler: 'euler_ancestral',
+        scheduler: 'karras',
+        steps: 28,
+        cfgScale: 6.5,
+        width: 832,
+        height: 1216,
+        denoisingStrength: 0.55,
+        seed: 1234,
+        clipSkip: 2,
+        stylePrefix: 'score_9, score_8_up, ',
+        negativePrompt: 'score_4, lowres',
+        editBeforeGenerate: true,
+        promptTemplates: [
+            { name: 'Current Scene', instruction: 'MY SCENE TEXT [[CharacterName]]', locked: true },
+            { name: 'Custom', instruction: 'MY CUSTOM [[prompt]]', locked: true },
+            { name: 'No Context', instruction: 'MY NO CONTEXT [[prompt]]' },
+            { name: 'Portraits', instruction: 'Generate a Stable Diffusion prompt of a character portrait for [[CharacterName]].' },
+            { name: 'Battle', instruction: 'A battle involving [[CharacterName]]: [[prompt]]' },
+        ],
+        generationModes: [{ name: 'Scene', promptTemplateIndex: 0 }],
+        loraRules: [{ keywords: 'sword', lora: 'sword.safetensors', strength: 0.8 }],
+        characterTagGenPrompt: 'MY TAG GEN PROMPT',
+        characterTags: { Celeste: 'blue hair, green eyes' },
+        cachedModels: ['ponyDiffusionV6XL.safetensors'],
+        cachedVAEs: [],
+        cachedSamplers: ['euler_ancestral'],
+        cachedSchedulers: ['karras'],
+        cachedLoRAs: ['sword.safetensors'],
+        cacheTimestamp: 1700000000000,
+    };
+}
+
+test('v1 migration moves every per-config value into one "Default" tags config', () => {
+    const v1 = v1Fixture();
+    const { settings, migrated } = normalizeSettings(v1);
+
+    assert.equal(migrated, true);
+    assert.equal(settings._version, SETTINGS_VERSION);
+    assert.equal(settings.configs.length, 1);
+
+    const config = settings.configs[0];
+    assert.equal(config.name, 'Default');
+    assert.equal(config.dialect, 'tags');
+    assert.equal(settings.activeConfigId, config.id);
+    for (const key of PER_CONFIG_KEYS) {
+        assert.deepEqual(config[key], v1[key], `config.${key} keeps the v1 value`);
+    }
+});
+
+test('v1 migration deletes the consumed flat keys and the ghost generationModes', () => {
+    const { settings } = normalizeSettings(v1Fixture());
+    for (const key of PER_CONFIG_KEYS) assert.equal(key in settings, false, `${key} removed from top level`);
+    assert.equal('generationModes' in settings, false);
+});
+
+test('universal values stay at the top level untouched', () => {
+    const v1 = v1Fixture();
+    const { settings } = normalizeSettings(v1);
+    for (const key of ['comfyuiUrl', 'editBeforeGenerate', 'characterTagGenPrompt', 'characterTags',
+        'cachedModels', 'cachedSamplers', 'cachedSchedulers', 'cachedLoRAs', 'cacheTimestamp']) {
+        assert.deepEqual(settings[key], v1[key], key);
+    }
+    assert.deepEqual(settings.promptTemplates.map(t => t.instruction), v1.promptTemplates.map(t => t.instruction));
+    assert.ok(settings.promptTemplates.every(t => typeof t.id === 'string' && t.id), 'templates get stable ids');
+});
+
+test('Q24: fixed modes copy the current template texts verbatim; extra templates become extra modes', () => {
+    const v1 = v1Fixture();
+    const { modes } = normalizeSettings(v1).settings.configs[0];
+
+    assert.deepEqual(modes.slice(0, 4).map(m => m.fixedKey), FIXED_MODES.map(s => s.fixedKey));
+    assert.deepEqual(modes.slice(0, 4).map(m => m.instruction), v1.promptTemplates.slice(0, 4).map(t => t.instruction));
+
+    const portraits = modes.find(m => m.fixedKey === 'portraits');
+    assert.equal(portraits.needsCharacter, true);
+    const noContext = modes.find(m => m.fixedKey === 'no-context');
+    assert.equal(noContext.usesChatContext, false);
+    assert.equal(noContext.needsFreeText, true);
+
+    const battle = modes.find(m => m.name === 'Battle');
+    assert.ok(battle, 'extra template carried over');
+    assert.equal(battle.fixedKey, null);
+    assert.equal(battle.needsCharacter, true);
+    assert.equal(battle.needsFreeText, true);
+    assert.equal(new Set(modes.map(m => m.id)).size, modes.length, 'mode ids unique');
+});
+
+test('a fixed template renamed or deleted in v1 falls back to the tags default', () => {
+    const v1 = v1Fixture();
+    v1.promptTemplates = v1.promptTemplates.filter(t => t.name !== 'Portraits');
+    const { modes } = normalizeSettings(v1).settings.configs[0];
+    const portraits = modes.find(m => m.fixedKey === 'portraits');
+    assert.match(portraits.instruction, /Danbooru tags for a portrait of \[\[CharacterName\]\]/);
+});
+
+test('normalising is idempotent and never re-migrates v2 data', () => {
+    const first = normalizeSettings(v1Fixture()).settings;
+    const { settings: second, migrated } = normalizeSettings(first);
+    assert.equal(migrated, false);
+    assert.deepEqual(second, first);
+});
+
+test('an export without _version is still recognised as v2 by its configs array', () => {
+    const { _version, ...exported } = normalizeSettings(v1Fixture()).settings;
+    const { settings, migrated } = normalizeSettings(exported);
+    assert.equal(migrated, false);
+    assert.equal(settings.configs[0].model, 'ponyDiffusionV6XL.safetensors');
+});
+
+test('normalizeSettings never mutates its input', () => {
+    const v1 = v1Fixture();
+    const before = JSON.stringify(v1);
+    normalizeSettings(v1);
+    assert.equal(JSON.stringify(v1), before);
+});
+
+test('a fresh install gets one seeded tags config', () => {
+    for (const input of [undefined, null, {}]) {
+        const { settings, migrated } = normalizeSettings(input);
+        assert.equal(migrated, false);
+        assert.equal(settings.configs.length, 1);
+        const config = settings.configs[0];
+        assert.equal(config.name, 'Default');
+        assert.equal(config.dialect, 'tags');
+        assert.equal(config.stylePrefix, 'masterpiece, best quality, ');
+        assert.match(config.negativePrompt, /lowres/);
+        assert.equal(config.modes.length, 4);
+        assert.match(config.modes[0].instruction, /Danbooru tags/);
+        assert.equal(settings.activeConfigId, config.id);
+    }
+});
+
+test('Q14/Q23: a prose config is seeded with empty prefixes and prose mode texts', () => {
+    const config = createConfig({ name: 'Flux', dialect: 'prose' });
+    assert.equal(config.stylePrefix, '');
+    assert.equal(config.negativePrompt, '');
+    assert.ok(config.modes.every(m => /natural-language/.test(m.instruction)));
+    assert.ok(config.modes.every(m => !/\[\[Name\]\]/.test(m.instruction)), 'no bracket directive under prose');
+});
+
+test('repairs: missing fixed modes are restored, bad active id and duplicate names fixed', () => {
+    const a = createConfig({ name: 'Pony' });
+    const b = createConfig({ name: 'pony', dialect: 'prose' });
+    a.modes = a.modes.filter(m => m.fixedKey !== 'portraits');
+    a.workflowJson = { not: 'a string' };
+    const { settings } = normalizeSettings({ _version: 2, configs: [a, b], activeConfigId: 'cfg_gone' });
+
+    assert.equal(settings.activeConfigId, a.id);
+    assert.equal(settings.configs[0].modes.filter(m => m.fixedKey === 'portraits').length, 1);
+    assert.equal(settings.configs[0].workflowJson, '');
+    assert.equal(settings.configs[1].name, 'pony (2)');
+});
+
+test('the settings view routes per-config keys to the active config', () => {
+    const { settings } = normalizeSettings(v1Fixture());
+    const second = createConfig({ name: 'Flux', dialect: 'prose' });
+    second.model = 'flux1-dev.safetensors';
+    settings.configs.push(second);
+    const view = createSettingsView(settings);
+
+    assert.equal(view.model, 'ponyDiffusionV6XL.safetensors');
+    assert.equal(view.comfyuiUrl, 'http://127.0.0.1:8188');
+
+    view.steps = 40;
+    view.comfyuiUrl = 'http://other:8188';
+    assert.equal(settings.configs[0].steps, 40, 'per-config write lands on the active config');
+    assert.equal('steps' in settings, false, 'and not at the top level');
+    assert.equal(settings.comfyuiUrl, 'http://other:8188');
+
+    view.loraRules.push({ keywords: 'axe', lora: 'axe.safetensors' });
+    assert.equal(settings.configs[0].loraRules.length, 2, 'in-place array edits reach the config');
+
+    settings.activeConfigId = second.id;
+    assert.equal(view.model, 'flux1-dev.safetensors', 'switching configs switches what the view reads');
+    assert.equal(view.steps, 20);
+    assert.equal(createSettingsView(settings), view, 'one view per stored object');
+});
