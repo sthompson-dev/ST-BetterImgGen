@@ -2764,13 +2764,14 @@ function showGenerateImageDialog(preselectedModeId = '') {
 //     working copy of the active config. Save commits it, Revert throws it
 //     away, and closing the modal or switching config while it differs asks
 //     first. Generation always reads the saved config.
-//   - UNIVERSAL panels (Templates / Characters / Server) write straight to the
+//   - UNIVERSAL panels (Templates / Characters / Card Links / Server) write
+//     straight to the
 //     stored settings and carry no save controls.
 // The modal is rebuilt on every open, so a draft never outlives it.
 
 const MODAL_ID = 'better-img-gen-modal';
 const CONFIG_PANELS = ['generation', 'modes', 'lora'];
-const UNIVERSAL_PANELS = ['templates', 'characters', 'server'];
+const UNIVERSAL_PANELS = ['templates', 'characters', 'links', 'server'];
 
 let settingsModal = null;
 let configDraft = null;
@@ -2817,6 +2818,7 @@ function openSettingsModal() {
                     <div class="better-img-gen-sidebar-group second">Universal</div>
                     ${sidebarItem('templates', '📋', 'Templates')}
                     ${sidebarItem('characters', '👤', 'Characters')}
+                    ${sidebarItem('links', '🔗', 'Card Links')}
                     ${sidebarItem('server', '🔌', 'Server')}
                 </div>
                 <div class="better-img-gen-content">${panels}</div>
@@ -2926,6 +2928,7 @@ function renderConfigPanels() {
 function renderUniversalPanels() {
     setPanelHtml('templates', buildTemplatesPanel());
     refreshCharactersPanel();
+    refreshCardLinksPanel();
     setPanelHtml('server', buildServerPanel());
 }
 
@@ -2934,6 +2937,9 @@ function resetDraft() {
     configDraft = createDraft(savedActiveConfig());
     renderConfigBar();
     renderConfigPanels();
+    // Every link row is a dropdown of the configs, so adding, deleting or
+    // renaming one leaves the list stale.
+    refreshCardLinksPanel();
 }
 
 // ── Wiring ────────────────────────────────────────────────
@@ -3022,6 +3028,7 @@ function wireConfigBar($modal) {
                     configDraft.name = details.name;
                     persistSettings();
                     renderConfigBar(); // a rename keeps the draft
+                    refreshCardLinksPanel(); // every row names the configs
                     return;
                 }
                 case 'delete': {
@@ -3034,7 +3041,6 @@ function wireConfigBar($modal) {
                     if (unlinked.length) {
                         toastr.info(`${unlinked.join(', ')} ${unlinked.length === 1 ? 'is' : 'are'} `
                             + 'no longer linked to a config.');
-                        refreshCharactersPanel();
                     }
                     break;
                 }
@@ -3503,8 +3509,6 @@ function wireCharacterPanelEvents() {
     if (genPrompt) {
         genPrompt.addEventListener('input', () => saveCharacterTagGenPrompt(genPrompt.value));
     }
-
-    wireCardLinks();
 
     // Character: Save Tags
     document.querySelectorAll('.better-img-gen-char-tags-save').forEach(btn => {
@@ -4165,7 +4169,6 @@ function buildCharactersPanel() {
             <div class="better-img-gen-section-subtitle">LLM instruction used when auto-generating SD tags for a character.</div>
             <textarea class="better-img-gen-textarea" id="better-img-gen-char-tag-gen-prompt" rows="3">${escapeHtml(s.characterTagGenPrompt)}</textarea>
         </div>
-        ${buildCardLinksSection()}
         <div class="better-img-gen-section">
             <div class="better-img-gen-section-title">👤 Character SD Tags</div>
             <div class="better-img-gen-section-subtitle">Per-character Stable Diffusion tags, swapped in for [[Name]] by Danbooru-tag configs.</div>
@@ -4176,10 +4179,14 @@ function buildCharactersPanel() {
     `;
 }
 
-// ── Card links section (Characters panel) ─────────────────
+// ── Card Links panel (universal) ──────────────────────────
 //
 // Which config generates for a given card's chats. Universal data, so it
-// commits on change like the rest of this panel — there is no draft here.
+// commits on change — there is no draft here.
+//
+// Its own panel rather than a section of Characters: the two are different
+// things keyed differently, and a list as long as the card library buried
+// under the tag editor is a list nobody finds.
 //
 // Keyed by avatar filename while the tag store above is keyed by name, which
 // is why they are two lists rather than one: a card is a card, and a character
@@ -4233,7 +4240,19 @@ function cardLinkRowHtml(row, configs) {
         </div>`;
 }
 
-function buildCardLinksSection() {
+/**
+ * Re-render the Card Links panel, if it is on screen. Its rows come from the
+ * card library and the link map, so any write to either leaves it stale until
+ * this runs. Its handlers are bound directly, so they are bound again here.
+ */
+function refreshCardLinksPanel() {
+    const panel = document.getElementById('better-img-gen-panel-links');
+    if (!panel) return;
+    panel.innerHTML = buildCardLinksPanel();
+    wireCardLinks();
+}
+
+function buildCardLinksPanel() {
     const stored = getStoredSettings();
     const configs = stored.configs || [];
     const links = getConfigLinks();
@@ -4244,12 +4263,12 @@ function buildCardLinksSection() {
     const dangling = rows.filter(r => r.dangling).length;
 
     return `
+        ${panelHeader('🔗', 'Card Links', 'live')}
         <div class="better-img-gen-section">
-            <div class="better-img-gen-section-title">🔗 Card Links</div>
             <div class="better-img-gen-section-subtitle">
                 A linked card decides which config the generate dialog opens with in its chats. Nothing is
                 switched behind your back — the active config stays where you left it, and a card with no
-                link uses it, as do group chats.
+                link uses it, as do group chats. Links follow the card, not the characters written on it.
             </div>
             <div class="better-img-gen-filterbar">
                 <span class="better-img-gen-link-count">
@@ -4289,7 +4308,7 @@ function wireCardLinks() {
         toastr.success(configId
             ? `${name} will generate with "${configById(configId)?.name}".`
             : `${name} is no longer linked.`);
-        refreshCharactersPanel();
+        refreshCardLinksPanel();
     });
 
     list.addEventListener('click', (event) => {
@@ -4298,7 +4317,7 @@ function wireCardLinks() {
         if (!avatar) return;
         writeConfigLinks(clearConfigLink(getConfigLinks(), avatar));
         toastr.info('Dangling link removed. Link the re-imported card instead.');
-        refreshCharactersPanel();
+        refreshCardLinksPanel();
     });
 
     document.getElementById('better-img-gen-link-card')?.addEventListener('click', async () => {
@@ -4313,7 +4332,7 @@ function wireCardLinks() {
         const active = savedActiveConfig();
         writeConfigLinks(setConfigLink(getConfigLinks(), avatar, active.id, name));
         toastr.success(`${name} linked to "${active.name}". Change it on the row if that is not the one.`);
-        refreshCharactersPanel();
+        refreshCardLinksPanel();
     });
 }
 

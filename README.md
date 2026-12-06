@@ -122,7 +122,9 @@ says so.
 
 ### Linking a config to a character card
 
-Under **Characters → Card Links**, link a card to a config and its chats generate with that config.
+Open the **Card Links** panel in the settings modal, link a card to a config, and its chats generate with
+that config. It is its own panel rather than part of Characters: the two are keyed differently — a link
+belongs to a card, the SD tags belong to a character name.
 
 - The link is resolved when the **Generate Image** dialog opens, which says which config it is using and why
 - Nothing is switched behind your back: the active config — the one the settings modal edits — stays where
