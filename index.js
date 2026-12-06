@@ -6,13 +6,20 @@
 
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
-import { normalizeSettings, createSettingsView, getActiveConfig, makeId } from './settings-model.js';
+import {
+    normalizeSettings, createSettingsView, getActiveConfig, makeId,
+    createLoraRule, splitLoraList, LORA_STRENGTH_MIN, LORA_STRENGTH_MAX,
+} from './settings-model.js';
 import {
     createDraft, dirtyPanels, isDirty, validateDraft, commitDraft,
     validateConfigName, uniqueName, addConfig, duplicateConfig, renameConfig, deleteConfig,
     addMode, removeMode, loadTemplateIntoMode, serverOptions, missingServerValues,
 } from './config-draft.js';
 import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt } from './prompt-pipeline.js';
+import {
+    selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack,
+    loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
+} from './lora-stack.js';
 
 // ── Verify imports ───────────────────────────────────────
 console.log('[BetterImgGen] generateQuietPrompt imported:', typeof generateQuietPrompt);
@@ -524,6 +531,44 @@ function extractLoRAs(objectInfo) {
     return [];
 }
 
+/**
+ * A LoRA's training metadata, for the trigger-word picker.
+ *
+ * ComfyUI serves the safetensors header at /view_metadata/loras. LoRAs trained
+ * with kohya carry `ss_tag_frequency`: how often each caption tag appeared in
+ * the training set. A real trigger word is usually a made-up token on nearly
+ * every image, which is why the counts are shown rather than a guess being
+ * made for the user.
+ */
+async function fetchLoraMetadata(comfyUrl, filename) {
+    const raw = await proxyFetch(comfyUrl, '/view_metadata/loras', { query: { filename } });
+    if (!raw || typeof raw !== 'object') return null;
+
+    const totals = new Map();
+    try {
+        const freq = JSON.parse(raw.ss_tag_frequency || '{}');
+        for (const tags of Object.values(freq)) {
+            for (const [tag, count] of Object.entries(tags || {})) {
+                const key = String(tag).trim();
+                if (key) totals.set(key, (totals.get(key) || 0) + Number(count || 0));
+            }
+        }
+    } catch {
+        // No usable tag data: the picker says so rather than showing nothing.
+    }
+
+    const arch = `${raw['modelspec.architecture'] || ''} ${raw.ss_base_model_version || ''}`;
+    return {
+        title: raw['modelspec.title'] || raw.ss_output_name || loraDisplayName(filename),
+        arch: /xl/i.test(arch) ? 'SDXL' : (/flux/i.test(arch) ? 'Flux' : (arch.trim() ? 'SD' : '')),
+        dim: raw.ss_network_dim || null,
+        alpha: raw.ss_network_alpha || null,
+        images: raw.ss_num_train_images || null,
+        date: String(raw['modelspec.date'] || '').slice(0, 10),
+        tags: [...totals.entries()].sort((a, b) => b[1] - a[1]),
+    };
+}
+
 function isCacheValid(settings) {
     if (!settings.cacheTimestamp) return false;
     return (Date.now() - settings.cacheTimestamp) < CACHE_MAX_AGE_MS;
@@ -655,143 +700,13 @@ function findMatchingBrace(str, startPos) {
     return -1; // No matching brace found
 }
 
-// ── LoRA Auto-Loading (Epic 5) ──────────────────────────
+// ── LoRA stack (Epic 5) ─────────────────────────────────
+//
+// The stack itself lives in lora-stack.js so it can be tested without
+// SillyTavern. Only the settings lookup belongs here.
 
 function getLoraRules() {
     return getSettings().loraRules || [];
-}
-
-function matchLoraKeywords(prompt, rule) {
-    if (!rule.keywords) return false;
-    const keywords = rule.keywords.split(',').map(k => k.trim().toLowerCase()).filter(k => k);
-    const promptLower = prompt.toLowerCase();
-    return keywords.some(kw => promptLower.includes(kw));
-}
-
-function applyLoraReplacement(prompt, rule) {
-    if (!rule.keywords) return prompt;
-    let result = prompt;
-    const keywords = rule.keywords.split(',').map(k => k.trim()).filter(k => k);
-    for (const kw of keywords) {
-        const regex = new RegExp(kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-        if (rule.replacement) {
-            result = result.replace(regex, rule.replacement);
-        } else {
-            result = result.replace(regex, '');
-        }
-    }
-    return result;
-}
-
-function findModelOutputNode(workflow) {
-    for (const [nodeId, node] of Object.entries(workflow)) {
-        if (node.class_type === 'CheckpointLoaderSimple' || node.class_type === 'CheckpointLoader') {
-            const outputs = node.outputs || [];
-            for (let i = 0; i < outputs.length; i++) {
-                const out = outputs[i];
-                if (typeof out === 'object' && out.name === 'MODEL') {
-                    return { nodeId, outputIndex: i };
-                }
-                if (out === 'MODEL') {
-                    return { nodeId, outputIndex: i };
-                }
-            }
-            // Default: MODEL is first output (index 0)
-            return { nodeId, outputIndex: 0 };
-        }
-    }
-    return null;
-}
-
-function findClipOutputNode(workflow) {
-    for (const [nodeId, node] of Object.entries(workflow)) {
-        if (node.class_type === 'CheckpointLoaderSimple' || node.class_type === 'CheckpointLoader') {
-            const outputs = node.outputs || [];
-            for (let i = 0; i < outputs.length; i++) {
-                const out = outputs[i];
-                if (typeof out === 'object' && out.name === 'CLIP') {
-                    return { nodeId, outputIndex: i };
-                }
-                if (out === 'CLIP') {
-                    return { nodeId, outputIndex: i };
-                }
-            }
-            // CLIP is typically second output (index 1)
-            return { nodeId, outputIndex: 1 };
-        }
-    }
-    return null;
-}
-
-function injectLoraNode(workflow, loraRule, modelNodeId, modelOutputIndex, clipNodeId, clipOutputIndex, loraIndex) {
-    const loraNodeId = `better-img-gen-lora-${loraIndex}`;
-    const loraNode = {
-        class_type: 'LoraLoader',
-        inputs: {
-            lora_name: loraRule.model,
-            strength_model: 1.0,
-            strength_clip: 1.0,
-            model: [modelNodeId, modelOutputIndex],
-            clip: [clipNodeId, clipOutputIndex],
-        },
-    };
-    workflow[loraNodeId] = loraNode;
-    return loraNodeId;
-}
-
-function injectLoraChain(workflow, matchedRules) {
-    if (!matchedRules || matchedRules.length === 0) return workflow;
-
-    const modelOutput = findModelOutputNode(workflow);
-    const clipOutput = findClipOutputNode(workflow);
-    if (!modelOutput || !clipOutput) return workflow;
-
-    let currentModelId = modelOutput.nodeId;
-    let currentModelOutput = modelOutput.outputIndex;
-    let currentClipId = clipOutput.nodeId;
-    let currentClipOutput = clipOutput.outputIndex;
-
-    const loraNodeIds = new Set();
-    matchedRules.forEach((rule, i) => {
-        const loraId = injectLoraNode(
-            workflow, rule,
-            currentModelId, currentModelOutput,
-            currentClipId, currentClipOutput,
-            i
-        );
-        loraNodeIds.add(loraId);
-        currentModelId = loraId;
-        currentModelOutput = 0;
-        currentClipId = loraId;
-        currentClipOutput = 1;
-    });
-
-    // Rewire downstream consumers: any node (except the LoRA nodes we just
-    // injected) that references the original checkpoint's MODEL or CLIP output
-    // must be updated to use the last LoRA node's output instead.  Without
-    // this the LoRA chain is created but nothing actually consumes its outputs.
-    const lastModelId = currentModelId;
-    const lastModelOutput = currentModelOutput;
-    const lastClipId = currentClipId;
-    const lastClipOutput = currentClipOutput;
-
-    for (const [nodeId, node] of Object.entries(workflow)) {
-        if (loraNodeIds.has(nodeId)) continue;
-        if (!node.inputs) continue;
-
-        for (const [inputName, inputValue] of Object.entries(node.inputs)) {
-            if (Array.isArray(inputValue) && inputValue.length === 2) {
-                const [srcNodeId, srcOutputIndex] = inputValue;
-                if (srcNodeId === modelOutput.nodeId && srcOutputIndex === modelOutput.outputIndex) {
-                    node.inputs[inputName] = [lastModelId, lastModelOutput];
-                } else if (srcNodeId === clipOutput.nodeId && srcOutputIndex === clipOutput.outputIndex) {
-                    node.inputs[inputName] = [lastClipId, lastClipOutput];
-                }
-            }
-        }
-    }
-
-    return workflow;
 }
 
 // ── Character Tag System (Epic 6) ────────────────────────
@@ -1528,16 +1443,12 @@ async function postImageToChat(result) {
  * @returns {Promise<{url: string, prompt: string, seed: number, negative: string, width: number, height: number}>}
  */
 async function renderPromptToImage(sdPrompt, s) {
-    // Apply LoRA keyword matching and replacement
-    const loraRules = getLoraRules();
-    const matchedRules = [];
-    let loraPrompt = sdPrompt;
-    for (const rule of loraRules) {
-        if (matchLoraKeywords(loraPrompt, rule)) {
-            matchedRules.push(rule);
-            loraPrompt = applyLoraReplacement(loraPrompt, rule);
-        }
-    }
+    // Decide the LoRA stack for this prompt, then add its trigger words. Both
+    // read the prompt as the LLM wrote it: matching must not see the triggers
+    // we are about to prepend, or one row's trigger could fire another row.
+    const activeLoras = selectActiveLoras(getLoraRules(), sdPrompt);
+    const loraPrompt = applyLoraTriggers(sdPrompt, activeLoras);
+    if (activeLoras.length) console.log('[BetterImgGen] LoRA stack:', describeLoraStack(activeLoras));
 
     const workflowStr = getWorkflowJson();
     if (!workflowStr) {
@@ -1567,7 +1478,10 @@ async function renderPromptToImage(sdPrompt, s) {
         throw new Error('Invalid workflow JSON: ' + validated.error);
     }
 
-    const finalWorkflow = injectLoraChain(validated.data, matchedRules);
+    const finalWorkflow = validated.data;
+    const applied = applyLoraStack(finalWorkflow, getLoraRules(), activeLoras);
+    console.log(`[BetterImgGen] LoRA stack applied via ${applied.mode}`
+        + (applied.nodeId ? ` (node ${applied.nodeId})` : '') + `: ${applied.applied} on`);
 
     // Pass the object, not a string — proxyFetch serializes it correctly
     const promptId = await submitToComfyUI(finalWorkflow, s.comfyuiUrl);
@@ -1986,7 +1900,7 @@ function showGenerateImageDialog(preselectedModeId = '') {
 // ── Settings Modal (Epic 2) ────────────────────────────────
 //
 // Two save regimes, made visible (Q11, option A):
-//   - CONFIG panels (Generation / Modes / LoRA Rules) edit `configDraft`, a
+//   - CONFIG panels (Generation / Modes / LoRA Stack) edit `configDraft`, a
 //     working copy of the active config. Save commits it, Revert throws it
 //     away, and closing the modal or switching config while it differs asks
 //     first. Generation always reads the saved config.
@@ -2039,7 +1953,7 @@ function openSettingsModal() {
                     <div class="better-img-gen-sidebar-group" id="better-img-gen-sidebar-config-group">Config</div>
                     ${sidebarItem('generation', '⚙', 'Generation', true)}
                     ${sidebarItem('modes', '💬', 'Modes')}
-                    ${sidebarItem('lora', '🎨', 'LoRA Rules')}
+                    ${sidebarItem('lora', '🎨', 'LoRA Stack')}
                     <div class="better-img-gen-sidebar-group second">Universal</div>
                     ${sidebarItem('templates', '📋', 'Templates')}
                     ${sidebarItem('characters', '👤', 'Characters')}
@@ -2177,8 +2091,11 @@ function wireSettingsModal($modal) {
 
     $modal.on('click', '#better-img-gen-close-btn', () => settingsModal?.dialog('close'));
 
-    // Expandable cards (modes, templates, characters)
-    $modal.on('click', '.better-img-gen-card-header', function () {
+    // Expandable cards (modes, templates, characters, LoRAs). Controls that
+    // live in a header — a LoRA's on/off switch, its reorder and remove
+    // buttons — must not also fold the card.
+    $modal.on('click', '.better-img-gen-card-header', function (e) {
+        if ($(e.target).closest('input, button, select, textarea, label').length) return;
         $(this).closest('.better-img-gen-card').toggleClass('expanded');
     });
 
@@ -2460,27 +2377,144 @@ function wireModesPanel($modal) {
 }
 
 function wireLoraPanel($modal) {
-    const redraw = () => {
+    /**
+     * Rows are addressed by id, not by array index: the ↑/↓ buttons reorder the
+     * array, and an index captured in the DOM would then point at a neighbour.
+     */
+    const indexOf = (el) => {
+        const id = $(el).closest('[data-lora-id]').attr('data-lora-id');
+        return (configDraft.loraRules || []).findIndex(r => r.id === id);
+    };
+    const ruleOf = (el) => configDraft.loraRules[indexOf(el)];
+
+    const redraw = (expandId) => {
+        const filter = String($('#better-img-gen-lora-filter').val() || '');
         setPanelHtml('lora', buildLoraPanel(configDraft));
+        if (filter) {
+            $('#better-img-gen-lora-filter').val(filter);
+            applyFilter(filter);
+        }
+        if (expandId) $modal.find(`[data-lora-id="${expandId}"]`).addClass('expanded');
         updateDraftState();
     };
 
-    $modal.on('click', '#better-img-gen-add-lora-rule', () => {
-        configDraft.loraRules.push({ keywords: '', model: '', replacement: '' });
-        redraw();
+    /** Hide the rows whose LoRA does not match what is typed in the filter box. */
+    const applyFilter = (text) => {
+        const q = String(text || '').trim().toLowerCase();
+        $modal.find('#better-img-gen-lora-list .better-img-gen-lora-card').each((_, el) => {
+            const rule = configDraft.loraRules.find(r => r.id === el.dataset.loraId);
+            const haystack = `${rule?.model || ''} ${rule?.keywords || ''} ${rule?.triggers || ''}`.toLowerCase();
+            el.hidden = q !== '' && !haystack.includes(q);
+        });
+    };
+
+    /** Keep the collapsed header honest without rebuilding the card. */
+    const refreshHeader = ($card, rule) => {
+        const keyword = rule.mode === 'keyword';
+        $card.toggleClass('off', !rule.on);
+        $card.find('.better-img-gen-lora-name').text(loraDisplayName(rule.model));
+        $card.find('.better-img-gen-card-title .better-img-gen-badge')
+            .text(keyword ? 'triggered' : 'always')
+            .toggleClass('triggered', keyword).toggleClass('always', !keyword);
+        $card.find('.better-img-gen-lora-readout').text(loraStrengthLabel(rule));
+        $('#better-img-gen-lora-summary').text(loraSummaryText(configDraft.loraRules));
+    };
+
+    $modal.on('input', '#better-img-gen-lora-filter', function () { applyFilter(this.value); });
+
+    $modal.on('click', '#better-img-gen-lora-collapse', () => {
+        $modal.find('#better-img-gen-lora-list .better-img-gen-lora-card').removeClass('expanded');
+    });
+
+    $modal.on('click', '#better-img-gen-add-lora-rule', async () => {
+        const files = await askLoraFiles();
+        if (files.length === 0) return;
+        const added = files.map(model => {
+            const rule = createLoraRule({ model });
+            configDraft.loraRules.push(rule);
+            return rule;
+        });
+        redraw(added.length === 1 ? added[0].id : null);
+        $modal.find(`[data-lora-id="${added[added.length - 1].id}"]`)[0]
+            ?.scrollIntoView({ block: 'nearest' });
     });
 
     $modal.on('click', '.better-img-gen-lora-remove', function () {
-        const index = Number($(this).closest('[data-lora-index]').attr('data-lora-index'));
-        configDraft.loraRules.splice(index, 1);
+        const rule = ruleOf(this);
+        if (!rule) return;
+        if (rule.model && !confirm(`Remove ${loraDisplayName(rule.model)} from the stack?`)) return;
+        configDraft.loraRules.splice(indexOf(this), 1);
         redraw();
     });
 
-    $modal.on('input change', '[data-lora-field]', function () {
-        const index = Number($(this).closest('[data-lora-index]').attr('data-lora-index'));
-        const rule = configDraft.loraRules[index];
+    $modal.on('click', '.better-img-gen-lora-move', function () {
+        const from = indexOf(this);
+        const to = from + Number(this.dataset.dir);
+        const rules = configDraft.loraRules;
+        if (from < 0 || to < 0 || to >= rules.length) return;
+        [rules[from], rules[to]] = [rules[to], rules[from]];
+        redraw(rules[to].id);
+    });
+
+    // Two buttons rather than a dropdown, so the whole choice is visible.
+    $modal.on('click', '.better-img-gen-seg-btn', function () {
+        const rule = ruleOf(this);
         if (!rule) return;
-        rule[this.dataset.loraField] = this.value;
+        const mode = this.dataset.loraMode;
+        if (rule.mode === mode) return;
+        rule.mode = mode;
+        const $card = $(this).closest('.better-img-gen-lora-card');
+        $card.find('.better-img-gen-seg-btn').removeClass('on');
+        $(this).addClass('on');
+        $card.find('.better-img-gen-lora-keywords').prop('hidden', mode !== 'keyword');
+        refreshHeader($card, rule);
+        updateDraftState();
+    });
+
+    $modal.on('click', '.better-img-gen-lora-pick', async function () {
+        const rule = ruleOf(this);
+        if (!rule?.model) return;
+        const chosen = await askLoraTriggers(rule.model, splitLoraList(rule.triggers));
+        if (chosen === null) return; // cancelled
+        rule.triggers = chosen.join(', ');
+        redraw(rule.id);
+    });
+
+    $modal.on('input change', '[data-lora-field]', function () {
+        const rule = ruleOf(this);
+        if (!rule) return;
+        const field = this.dataset.loraField;
+        const $card = $(this).closest('.better-img-gen-lora-card');
+
+        if (this.type === 'checkbox') {
+            rule[field] = this.checked;
+        } else if (field === 'sm' || field === 'sc') {
+            const n = Number(this.value);
+            // An empty or half-typed number box must not wipe the stored value.
+            if (this.value === '' || !Number.isFinite(n)) return;
+            rule[field] = Math.min(LORA_STRENGTH_MAX, Math.max(LORA_STRENGTH_MIN, n));
+            // The slider and the number box share the field; move the other one.
+            $card.find(`[data-lora-field="${field}"]`).each((_, el) => {
+                if (el !== this) el.value = rule[field];
+            });
+        } else {
+            rule[field] = this.value;
+        }
+
+        // A linked row keeps sc equal to sm in the stored data, not just at
+        // injection time. Leaving sc stale would make the row look unlinked to
+        // the normaliser on the next load, and it would come back unlinked.
+        if (rule.linked && (field === 'sm' || field === 'linked')) {
+            rule.sc = loraStrength(rule.sm);
+            $card.find('[data-lora-field="sc"]').each((_, el) => { el.value = rule.sc; });
+        }
+
+        if (field === 'linked') $card.find('.better-img-gen-lora-clip').prop('hidden', this.checked);
+        // Changing the file invalidates the trigger words read from the old one.
+        if (field === 'model') {
+            $card.find('.better-img-gen-lora-pick').prop('disabled', !rule.model);
+        }
+        refreshHeader($card, rule);
         updateDraftState();
     });
 }
@@ -2846,29 +2880,330 @@ function buildModesPanel(c) {
     `;
 }
 
-function buildLoraPanel(c) {
-    const s = getStoredSettings();
-    const rows = (c.loraRules || []).map((rule, i) => `
-        <div class="better-img-gen-inline-row" data-lora-index="${i}">
-            <input type="text" class="better-img-gen-input" data-lora-field="keywords"
-                   value="${escapeHtml(rule.keywords || '')}" placeholder="keyword1, keyword2">
-            ${serverSelectHtml(s.cachedLoRAs, rule.model, '— Select LoRA —', 'data-lora-field="model"')}
-            <input type="text" class="better-img-gen-input" data-lora-field="replacement"
-                   value="${escapeHtml(rule.replacement || '')}" placeholder="Replacement text (optional)">
-            <button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-lora-remove">✕</button>
-        </div>
-    `).join('');
+/** "3 always on · 2 triggered · 1 off or unset" for the panel subtitle. */
+function loraSummaryText(rules) {
+    if (!rules || rules.length === 0) return '';
+    const always = rules.filter(r => r.on && r.mode !== 'keyword' && r.model).length;
+    const triggered = rules.filter(r => r.on && r.mode === 'keyword' && r.model).length;
+    return `${always} always on · ${triggered} triggered · ${rules.length - always - triggered} off or unset`;
+}
 
+/** `0.40` or `0.40 / 0.20` when the strengths are unlinked. */
+function loraStrengthLabel(rule) {
+    const sm = loraStrength(rule.sm).toFixed(2);
+    if (rule.linked) return sm;
+    return `${sm} / ${loraClipStrength(rule).toFixed(2)}`;
+}
+
+/** One strength control: a slider and a number box driving the same field. */
+function loraStrengthField(label, field, value) {
+    const v = loraStrength(value);
     return `
-        ${panelHeader('🎨', 'LoRA Rules', 'draft')}
-        <div class="better-img-gen-section">
-            <div class="better-img-gen-section-subtitle">When prompt keywords match, the corresponding LoRA is automatically injected into the workflow.</div>
-            <div id="better-img-gen-lora-list">
-                ${rows || '<p style="color:#8a7a60;">No LoRA rules yet. Click "+ Add LoRA Rule" to create one.</p>'}
-            </div>
-            <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-lora-rule">+ Add LoRA Rule</button>
+        <div class="better-img-gen-lora-strength">
+            <label>${label}</label>
+            <input type="range" class="better-img-gen-range" data-lora-field="${field}"
+                   min="-1" max="2" step="0.05" value="${v}">
+            <input type="number" class="better-img-gen-input better-img-gen-lora-number"
+                   data-lora-field="${field}" min="${LORA_STRENGTH_MIN}" max="${LORA_STRENGTH_MAX}"
+                   step="0.05" value="${v}">
         </div>
     `;
+}
+
+/** The chosen trigger words as chips, with the button that opens the picker. */
+function loraTriggerStrip(rule) {
+    const triggers = splitLoraList(rule.triggers);
+    const chips = triggers.length
+        ? triggers.map(t => `<span class="better-img-gen-chip-sm">${escapeHtml(t)}</span>`).join('')
+        : '<span class="better-img-gen-chip-none">none chosen</span>';
+    return `
+        <div class="better-img-gen-trigger-strip">
+            ${chips}
+            <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-lora-pick"
+                    ${rule.model ? '' : 'disabled title="Choose a LoRA first."'}>Pick from file…</button>
+        </div>
+    `;
+}
+
+function buildLoraCard(rule, s, index, total) {
+    const keyword = rule.mode === 'keyword';
+    return `
+        <div class="better-img-gen-card better-img-gen-lora-card${rule.on ? '' : ' off'}" data-lora-id="${escapeHtml(rule.id)}">
+            <div class="better-img-gen-card-header">
+                <span class="better-img-gen-card-title">
+                    <label class="better-img-gen-checkbox" title="Switch this LoRA on or off">
+                        <input type="checkbox" data-lora-field="on"${rule.on ? ' checked' : ''}>
+                    </label>
+                    <span class="better-img-gen-lora-name">${escapeHtml(loraDisplayName(rule.model))}</span>
+                    <span class="better-img-gen-badge ${keyword ? 'triggered' : 'always'}">${keyword ? 'triggered' : 'always'}</span>
+                    <span class="better-img-gen-lora-readout">${escapeHtml(loraStrengthLabel(rule))}</span>
+                </span>
+                <span class="better-img-gen-lora-controls">
+                    <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-lora-move"
+                            data-dir="-1" title="Move up"${index === 0 ? ' disabled' : ''}>↑</button>
+                    <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-lora-move"
+                            data-dir="1" title="Move down"${index === total - 1 ? ' disabled' : ''}>↓</button>
+                    <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-danger better-img-gen-lora-remove"
+                            title="Remove this LoRA">✕</button>
+                    <span class="better-img-gen-card-toggle">▶</span>
+                </span>
+            </div>
+            <div class="better-img-gen-card-body">
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>LoRA</label>
+                    ${serverSelectHtml(s.cachedLoRAs, rule.model, '— Select LoRA —', 'data-lora-field="model"')}
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>When to apply</label>
+                    <div class="better-img-gen-seg">
+                        <button class="better-img-gen-seg-btn${keyword ? '' : ' on'}"
+                                data-lora-mode="always">Always</button>
+                        <button class="better-img-gen-seg-btn${keyword ? ' on' : ''}"
+                                data-lora-mode="keyword">Triggered</button>
+                    </div>
+                </div>
+                <div class="better-img-gen-field better-img-gen-lora-keywords" style="margin-bottom:8px;"${keyword ? '' : ' hidden'}>
+                    <label>Trigger keywords</label>
+                    <input type="text" class="better-img-gen-input" data-lora-field="keywords"
+                           value="${escapeHtml(rule.keywords || '')}" placeholder="kissing, hugging, embrace">
+                    <div class="better-img-gen-field-hint">Any one of these in the prompt switches this LoRA on. Matched as whole words.</div>
+                </div>
+                ${loraStrengthField('Strength', 'sm', rule.sm)}
+                <label class="better-img-gen-checkbox" style="margin:4px 0 8px;">
+                    <input type="checkbox" data-lora-field="linked"${rule.linked ? ' checked' : ''}>
+                    Use one strength for both model and CLIP
+                </label>
+                <div class="better-img-gen-lora-clip"${rule.linked ? ' hidden' : ''}>
+                    ${loraStrengthField('CLIP strength', 'sc', rule.sc)}
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:0;">
+                    <label>Trigger words added to the prompt</label>
+                    ${loraTriggerStrip(rule)}
+                    <div class="better-img-gen-field-hint">Prepended to the positive prompt whenever this LoRA applies. Skipped if the prompt already contains them.</div>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function buildLoraPanel(c) {
+    const s = getStoredSettings();
+    const rules = c.loraRules || [];
+    const cards = rules.map((rule, i) => buildLoraCard(rule, s, i, rules.length)).join('');
+
+    return `
+        ${panelHeader('🎨', 'LoRA Stack', 'draft')}
+        <div class="better-img-gen-section">
+            <div class="better-img-gen-section-subtitle">
+                An ordered stack of LoRAs for this config. Each one is switched on or off, has its own
+                strength, and either applies to every image or only when a keyword appears in the prompt.
+                They are chained in the order listed.
+            </div>
+            <div class="better-img-gen-lora-summary" id="better-img-gen-lora-summary">${loraSummaryText(rules)}</div>
+            <div class="better-img-gen-filterbar">
+                <input type="text" class="better-img-gen-input" id="better-img-gen-lora-filter"
+                       placeholder="Filter this stack…">
+                <button class="better-img-gen-btn better-img-gen-btn-small" id="better-img-gen-lora-collapse">Collapse all</button>
+                <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-lora-rule">+ Add LoRA</button>
+            </div>
+            <div id="better-img-gen-lora-list">
+                ${cards || '<p style="color:#8a7a60;">No LoRAs yet. Press "+ Add LoRA" to build a stack.</p>'}
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * The rows of the Add-LoRA picker, filtered by the search box. LoRAs already in
+ * the stack are listed but ticked out, so the list stays a complete picture of
+ * what is installed.
+ */
+function loraPickerRows(filter) {
+    const inStack = new Set((configDraft?.loraRules || []).map(r => r.model).filter(Boolean));
+    const q = String(filter || '').trim().toLowerCase();
+    const all = serverOptions(getStoredSettings().cachedLoRAs, '').map(o => o.value);
+    const shown = all.filter(f => !q || f.toLowerCase().includes(q));
+
+    const rows = shown.map(f => {
+        const parts = f.replace(/\\/g, '/').split('/');
+        const folder = parts.length > 1 ? `${parts.slice(0, -1).join('/')}/` : '';
+        const added = inStack.has(f);
+        return `
+            <label class="better-img-gen-pick${added ? ' added' : ''}">
+                <input type="checkbox" value="${escapeHtml(f)}"${added ? ' disabled' : ''}>
+                <span class="better-img-gen-pick-folder">${escapeHtml(folder)}</span>
+                <span>${escapeHtml(loraDisplayName(f))}</span>
+                ${added ? '<span class="better-img-gen-pick-note">in stack</span>' : ''}
+            </label>`;
+    }).join('');
+
+    return {
+        html: rows || `<div class="better-img-gen-pick-empty">${all.length
+            ? 'No LoRA matches that search.'
+            : 'No LoRAs cached yet. Press Test Connection on the Server panel first.'}</div>`,
+        note: all.length
+            ? `${shown.length} of ${all.length} installed LoRAs shown`
+            : '',
+    };
+}
+
+/**
+ * The Add-LoRA picker: a searchable, multi-select list of everything the server
+ * reported.
+ *
+ * @returns {Promise<string[]>} the chosen filenames, empty when cancelled.
+ */
+function askLoraFiles() {
+    return new Promise(resolve => {
+        const first = loraPickerRows('');
+        const $dlg = $(`
+            <div class="better-img-gen-dialog">
+                <div class="better-img-gen-field-hint" style="margin:0 0 9px;">
+                    Tick as many as you like, then add them in one go.
+                </div>
+                <input type="text" class="better-img-gen-input" id="better-img-gen-pick-search"
+                       placeholder="Search your installed LoRAs…" style="margin-bottom:9px;">
+                <div class="better-img-gen-picklist" id="better-img-gen-pick-list">${first.html}</div>
+                <div class="better-img-gen-pick-count" id="better-img-gen-pick-count">${escapeHtml(first.note)}</div>
+            </div>
+        `).appendTo('body');
+
+        let chosen = [];
+        const add = () => {
+            chosen = $dlg.find('#better-img-gen-pick-list input:checked').map((_, el) => el.value).get();
+            $dlg.dialog('close');
+        };
+
+        // Ticks live in the DOM, so re-rendering the list on every keystroke
+        // would throw them away. Remember them and put them back.
+        $dlg.on('input', '#better-img-gen-pick-search', function () {
+            const ticked = new Set($dlg.find('#better-img-gen-pick-list input:checked').map((_, el) => el.value).get());
+            const next = loraPickerRows(this.value);
+            $dlg.find('#better-img-gen-pick-list').html(next.html);
+            $dlg.find('#better-img-gen-pick-count').text(next.note);
+            $dlg.find('#better-img-gen-pick-list input').each((_, el) => {
+                if (ticked.has(el.value)) el.checked = true;
+            });
+        });
+
+        $dlg.dialog({
+            title: 'Add LoRAs to this config',
+            modal: true,
+            width: 560,
+            height: 520,
+            buttons: [
+                { text: 'Add selected', click: add },
+                { text: 'Cancel', click: () => $dlg.dialog('close') },
+            ],
+            close: () => {
+                $dlg.dialog('destroy').remove();
+                resolve(chosen);
+            },
+        });
+        $dlg.find('#better-img-gen-pick-search').trigger('focus');
+    });
+}
+
+/** The chips of the trigger-word dialog, once the file's metadata is in. */
+function triggerChipsHtml(meta, selected) {
+    const rows = markLikelyTriggers(meta?.tags);
+    if (rows.length === 0) {
+        return `<div class="better-img-gen-field-hint">
+            This LoRA has no tag data in its file, so there is nothing to suggest. Type the
+            trigger words yourself below.
+        </div>`;
+    }
+    const picked = new Set(selected);
+    return rows.map(r => {
+        const sel = picked.has(r.tag);
+        const classes = ['better-img-gen-chip', sel ? 'sel' : '', r.likely && !sel ? 'likely' : '']
+            .filter(Boolean).join(' ');
+        return `<span class="${classes}" data-trigger="${escapeHtml(r.tag)}">${escapeHtml(r.tag)}<span class="better-img-gen-chip-n">${r.count}</span></span>`;
+    }).join('');
+}
+
+/** The dialog's subtitle: what the file itself says about the LoRA. */
+function triggerMetaHtml(filename, meta) {
+    const file = `<div class="better-img-gen-dlg-file">${escapeHtml(filename)}</div>`;
+    if (!meta) return file;
+    const bits = [meta.arch, meta.dim ? `rank ${meta.dim} / α${meta.alpha}` : '', meta.images ? `${meta.images} training images` : '', meta.date]
+        .filter(Boolean).map(b => escapeHtml(String(b)));
+    return (bits.length ? `<div>${bits.join(' · ')}</div>` : '') + file;
+}
+
+/**
+ * The trigger-word dialog: the LoRA's own tag frequencies, read from the file,
+ * with the counts shown so a real trigger word can be told from subject matter.
+ *
+ * @returns {Promise<string[]|null>} the chosen words, or null when cancelled.
+ */
+function askLoraTriggers(filename, selected) {
+    return new Promise(resolve => {
+        const $dlg = $(`
+            <div class="better-img-gen-dialog">
+                <div class="better-img-gen-dlg-meta" id="better-img-gen-trig-meta">${triggerMetaHtml(filename, null)}</div>
+                <div class="better-img-gen-dlg-label">
+                    Trigger words
+                    <button class="better-img-gen-btn-link" id="better-img-gen-trig-all">all</button>
+                    <button class="better-img-gen-btn-link" id="better-img-gen-trig-none">none</button>
+                </div>
+                <div class="better-img-gen-field-hint" style="margin:0 0 9px;">
+                    Tap the ones you want. They are added to the prompt whenever this LoRA applies.
+                    The number is how many training images carried that tag — a real trigger word is
+                    usually a made-up word on nearly every image.
+                </div>
+                <div class="better-img-gen-chips" id="better-img-gen-trig-chips">
+                    <span class="better-img-gen-field-hint">Reading the file…</span>
+                </div>
+                <div class="better-img-gen-field" style="margin-top:12px;">
+                    <label>Or type your own</label>
+                    <input type="text" class="better-img-gen-input" id="better-img-gen-trig-manual"
+                           placeholder="comma separated">
+                </div>
+            </div>
+        `).appendTo('body');
+
+        let result = null;
+        const save = () => {
+            const chips = $dlg.find('#better-img-gen-trig-chips .better-img-gen-chip.sel')
+                .map((_, el) => el.dataset.trigger).get();
+            const typed = splitLoraList($dlg.find('#better-img-gen-trig-manual').val());
+            result = [...new Set([...chips, ...typed])];
+            $dlg.dialog('close');
+        };
+
+        $dlg.on('click', '.better-img-gen-chip', function () { $(this).toggleClass('sel'); });
+        $dlg.on('click', '#better-img-gen-trig-all', () => $dlg.find('.better-img-gen-chip').addClass('sel'));
+        $dlg.on('click', '#better-img-gen-trig-none', () => $dlg.find('.better-img-gen-chip').removeClass('sel'));
+
+        $dlg.dialog({
+            title: `Trigger words — ${loraDisplayName(filename)}`,
+            modal: true,
+            width: 560,
+            height: 520,
+            buttons: [
+                { text: 'Use these', click: save },
+                { text: 'Cancel', click: () => $dlg.dialog('close') },
+            ],
+            close: () => {
+                $dlg.dialog('destroy').remove();
+                resolve(result);
+            },
+        });
+
+        // The metadata read is a round trip to ComfyUI, so the dialog opens
+        // first and fills in when the answer lands.
+        fetchLoraMetadata(getStoredSettings().comfyuiUrl, filename).then(meta => {
+            if (!$dlg.closest('body').length) return; // closed while we waited
+            $dlg.find('#better-img-gen-trig-meta').html(triggerMetaHtml(filename, meta));
+            $dlg.find('#better-img-gen-trig-chips').html(triggerChipsHtml(meta, selected));
+        }).catch(err => {
+            console.warn('[BetterImgGen] LoRA metadata read failed:', err);
+            $dlg.find('#better-img-gen-trig-chips').html(
+                '<span class="better-img-gen-field-hint">Could not read the file from ComfyUI. '
+                + 'Type the trigger words yourself below.</span>');
+        });
+    });
 }
 
 function buildTemplatesPanel() {

@@ -58,9 +58,27 @@ test('v1 migration moves every per-config value into one "Default" tags config',
     assert.equal(config.name, 'Default');
     assert.equal(config.dialect, 'tags');
     assert.equal(settings.activeConfigId, config.id);
+    // loraRules is the one per-config key that is rewritten rather than copied:
+    // v1 rows carry `lora`/`strength`, which the LoRA stack reads as
+    // `model`/`sm`/`sc`. Its own test below covers the conversion.
     for (const key of PER_CONFIG_KEYS) {
+        if (key === 'loraRules') continue;
         assert.deepEqual(config[key], v1[key], `config.${key} keeps the v1 value`);
     }
+});
+
+test('v1 LoRA rules become stack rows, keeping their LoRA and strength', () => {
+    const { settings } = normalizeSettings(v1Fixture());
+    const [rule] = settings.configs[0].loraRules;
+
+    assert.equal(rule.model, 'sword.safetensors', 'v1 `lora` becomes `model`');
+    assert.equal(rule.sm, 0.8, 'v1 `strength` drives strength_model');
+    assert.equal(rule.sc, 0.8, 'and strength_clip');
+    assert.equal(rule.linked, true, 'equal strengths come through linked');
+    assert.equal(rule.mode, 'keyword', 'a row with keywords is a triggered row');
+    assert.equal(rule.keywords, 'sword');
+    assert.equal(rule.on, true, 'migrated rows arrive switched on');
+    assert.match(rule.id, /^lora_/);
 });
 
 test('v1 migration deletes the consumed flat keys and the ghost generationModes', () => {

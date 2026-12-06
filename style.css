@@ -627,3 +627,364 @@
     width: auto;
     min-width: 220px;
 }
+
+/* ── LoRA stack ─────────────────────────────────────────── */
+
+.better-img-gen-lora-summary {
+    font-size: 11px;
+    color: #8a7a60;
+    margin-bottom: 8px;
+}
+
+.better-img-gen-lora-summary:empty {
+    display: none;
+}
+
+.better-img-gen-lora-card .better-img-gen-card-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.better-img-gen-lora-card .better-img-gen-card-title .better-img-gen-badge {
+    margin-left: 0;
+}
+
+/* A switched-off LoRA stays legible but clearly inert. */
+.better-img-gen-lora-card.off .better-img-gen-lora-name,
+.better-img-gen-lora-card.off .better-img-gen-lora-readout {
+    opacity: 0.45;
+    text-decoration: line-through;
+}
+
+.better-img-gen-lora-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-lora-readout {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 11px;
+    color: #e08a4e;
+}
+
+.better-img-gen-lora-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-lora-controls .better-img-gen-btn {
+    padding: 2px 7px;
+    line-height: 1.2;
+}
+
+.better-img-gen-lora-strength {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+
+.better-img-gen-lora-strength > label {
+    flex: 0 0 90px;
+    font-size: 11px;
+    color: #8a7a60;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+/*
+ * An author `display` beats the UA stylesheet's `[hidden] { display: none }`,
+ * so the flex containers this panel folds away need it spelled out. Without
+ * this the keyword field stays visible in `always` mode.
+ */
+.better-img-gen-field[hidden],
+.better-img-gen-lora-strength[hidden] {
+    display: none;
+}
+
+.better-img-gen-range {
+    flex: 1;
+    accent-color: #e08a4e;
+    min-width: 0;
+}
+
+.better-img-gen-lora-number {
+    flex: 0 0 70px;
+    width: 70px;
+}
+
+.better-img-gen-field-hint {
+    font-size: 10px;
+    color: #8a7a60;
+    margin-top: 3px;
+}
+
+/* ── Filter row above the stack ──────────────────────────── */
+
+.better-img-gen-filterbar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 10px;
+}
+
+.better-img-gen-filterbar .better-img-gen-input {
+    flex: 1;
+    min-width: 0;
+}
+
+/* ── Always | Triggered ──────────────────────────────────── */
+
+.better-img-gen-seg {
+    display: inline-flex;
+    align-self: flex-start;
+    border: 1px solid #4a4038;
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.better-img-gen-seg-btn {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 12px;
+    padding: 5px 20px;
+    cursor: pointer;
+    background: #272320;
+    color: #8a7a60;
+    border: none;
+    border-right: 1px solid #4a4038;
+}
+
+.better-img-gen-seg-btn:last-child {
+    border-right: none;
+}
+
+.better-img-gen-seg-btn:hover {
+    background: #332e29;
+    color: #d4c4a8;
+}
+
+.better-img-gen-seg-btn.on {
+    background: #e07b39;
+    color: #fff4e6;
+}
+
+/* The badge takes its colour from the mode, so a folded row still reads. */
+.better-img-gen-badge.always {
+    border-color: #4a6a4a;
+    color: #80c080;
+}
+
+.better-img-gen-badge.triggered {
+    border-color: #6a5430;
+    color: #d9a84e;
+}
+
+/* ── Trigger words on a row ──────────────────────────────── */
+
+.better-img-gen-trigger-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+.better-img-gen-chip-sm {
+    font-size: 11px;
+    padding: 2px 9px;
+    border-radius: 10px;
+    background: #3a2d1f;
+    border: 1px solid #5a4028;
+    color: #e08a4e;
+}
+
+.better-img-gen-chip-none {
+    font-size: 11px;
+    color: #8a7a60;
+    font-style: italic;
+}
+
+/* ── LoRA dialogs (Add LoRA, trigger words) ──────────────── */
+
+.better-img-gen-dialog {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 13px;
+    color: #d4c4a8;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    box-sizing: border-box;
+}
+
+.better-img-gen-dlg-meta {
+    font-size: 11px;
+    color: #8a7a60;
+    line-height: 1.6;
+    margin-bottom: 10px;
+}
+
+.better-img-gen-dlg-file {
+    color: #9a8a70;
+    word-break: break-all;
+}
+
+.better-img-gen-dlg-label {
+    font-size: 11px;
+    color: #e08a4e;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 7px;
+}
+
+.better-img-gen-btn-link {
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 11px;
+    color: #8a7a60;
+    text-decoration: underline;
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+.better-img-gen-btn-link:hover {
+    color: #e08a4e;
+}
+
+/* ── Trigger-word chips ──────────────────────────────────── */
+
+.better-img-gen-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    overflow-y: auto;
+    align-content: flex-start;
+    flex: 1;
+    min-height: 60px;
+}
+
+.better-img-gen-chip {
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 13px;
+    cursor: pointer;
+    background: #272320;
+    border: 1px solid #4a4038;
+    color: #d4c4a8;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    user-select: none;
+    height: fit-content;
+}
+
+.better-img-gen-chip:hover {
+    border-color: #e08a4e;
+}
+
+.better-img-gen-chip.sel {
+    background: #3a2d1f;
+    border-color: #e08a4e;
+    color: #e08a4e;
+}
+
+.better-img-gen-chip-n {
+    font-size: 10px;
+    color: #8a7a60;
+}
+
+.better-img-gen-chip.sel .better-img-gen-chip-n {
+    color: #b8864e;
+}
+
+/* A tag frequent enough to look like a real trigger word. */
+.better-img-gen-chip.likely {
+    border-color: #d9a84e;
+}
+
+.better-img-gen-chip.likely .better-img-gen-chip-n {
+    color: #d9a84e;
+}
+
+/* ── Add-LoRA picker ─────────────────────────────────────── */
+
+.better-img-gen-picklist {
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    overflow-y: auto;
+    background: #272320;
+    flex: 1;
+    min-height: 120px;
+}
+
+.better-img-gen-pick {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 10px;
+    border-bottom: 1px solid #332c27;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.better-img-gen-pick:last-child {
+    border-bottom: none;
+}
+
+.better-img-gen-pick:hover {
+    background: #332e29;
+}
+
+.better-img-gen-pick.added {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.better-img-gen-pick.added:hover {
+    background: none;
+}
+
+.better-img-gen-pick input {
+    accent-color: #e08a4e;
+    margin: 0;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-pick-folder {
+    color: #8a7a60;
+    font-size: 11px;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-pick-note {
+    margin-left: auto;
+    font-size: 10px;
+    color: #8a7a60;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-pick-empty,
+.better-img-gen-pick-count {
+    font-size: 11px;
+    color: #8a7a60;
+    padding: 8px 10px;
+}
+
+.better-img-gen-pick-count {
+    padding: 8px 0 0;
+}
+
+/* A row the stack filter has hidden. */
+.better-img-gen-lora-card[hidden] {
+    display: none;
+}

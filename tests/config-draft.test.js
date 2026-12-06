@@ -174,6 +174,6 @@ test('Q21: missingServerValues reports only against non-empty lists', () => {
     };
     assert.deepEqual(missingServerValues(config, caches), [
         { label: 'Model', value: 'old.safetensors' },
-        { label: 'LoRA rule 2', value: 'gone.safetensors' },
+        { label: 'LoRA gone', value: 'gone.safetensors' },
     ]);
 });

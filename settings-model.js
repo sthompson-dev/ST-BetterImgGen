@@ -8,11 +8,23 @@
 //   { _version: 2, <universal keys>, activeConfigId, configs: [Config] }
 //   Config = { id, name, dialect: 'tags' | 'prose', <per-config keys>, modes: [Mode] }
 //   Mode   = { id, name, instruction, fixedKey, needsCharacter, needsFreeText, usesChatContext }
+//   Lora   = { id, model, on, mode: 'always' | 'keyword', keywords, sm, sc, linked, triggers }
 // ============================================================
 
 export const SETTINGS_VERSION = 2;
 
 export const DIALECTS = ['tags', 'prose'];
+
+/** How a LoRA row decides whether it applies to a generation. */
+export const LORA_MODES = ['always', 'keyword'];
+
+/**
+ * Strength bounds. ComfyUI itself accepts a far wider range, but values outside
+ * this one are almost always a typo or a stray slider, and a runaway strength
+ * costs a whole generation to discover.
+ */
+export const LORA_STRENGTH_MIN = -4;
+export const LORA_STRENGTH_MAX = 4;
 
 /** Keys stored on each config rather than at the top level. */
 export const PER_CONFIG_KEYS = [
@@ -147,6 +159,70 @@ function configDefault(key, dialect) {
     return clone(CONFIG_VALUE_DEFAULTS[key]);
 }
 
+// ── LoRA rows ─────────────────────────────────────────────
+
+/** Split a comma-separated field into trimmed, non-empty parts. */
+export function splitLoraList(value) {
+    if (Array.isArray(value)) return value.map(v => String(v).trim()).filter(Boolean);
+    return String(value ?? '').split(',').map(v => v.trim()).filter(Boolean);
+}
+
+function clampStrength(value, fallback) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(LORA_STRENGTH_MAX, Math.max(LORA_STRENGTH_MIN, n));
+}
+
+/** A new, empty row. Always-on is the common case, so it is the default. */
+export function createLoraRule(overrides = {}) {
+    return normalizeLoraRule({ mode: 'always', on: true, sm: 1, sc: 1, ...overrides });
+}
+
+/**
+ * Bring one stored row up to the current shape.
+ *
+ * Three generations of data land here:
+ *   v1          { keywords, lora, strength }
+ *   early v2    { keywords, model, replacement }
+ *   current     { id, model, on, mode, keywords, sm, sc, linked, triggers }
+ *
+ * `lora` → `model` and `strength` → `sm`/`sc` recover v1 rows, which the
+ * earlier normaliser never converted — it only checked that `loraRules` was an
+ * array, so a v1 user's rules silently lost their LoRA and strength. The old
+ * `replacement` text becomes `triggers`: it was swapped into the prompt in
+ * place of the keyword, which in practice is what people put there.
+ */
+export function normalizeLoraRule(input) {
+    const raw = isPlainObject(input) ? input : {};
+    const keywords = typeof raw.keywords === 'string' ? raw.keywords : splitLoraList(raw.keywords).join(', ');
+    const triggers = raw.triggers !== undefined
+        ? (typeof raw.triggers === 'string' ? raw.triggers : splitLoraList(raw.triggers).join(', '))
+        : (typeof raw.replacement === 'string' ? raw.replacement : '');
+
+    // A row with keywords but no explicit mode came from the keyword-only era.
+    const mode = LORA_MODES.includes(raw.mode) ? raw.mode : (keywords.trim() ? 'keyword' : 'always');
+
+    const legacyStrength = raw.strength !== undefined ? clampStrength(raw.strength, 1) : undefined;
+    const sm = clampStrength(raw.sm, legacyStrength ?? 1);
+    const sc = clampStrength(raw.sc, legacyStrength ?? sm);
+
+    return {
+        id: typeof raw.id === 'string' && raw.id ? raw.id : makeId('lora'),
+        model: typeof raw.model === 'string' && raw.model
+            ? raw.model
+            : (typeof raw.lora === 'string' ? raw.lora : ''),
+        on: raw.on !== false,
+        mode,
+        keywords,
+        sm,
+        sc,
+        // Linked means "one strength drives both". Mismatched stored values say
+        // otherwise, whatever the stored flag claims.
+        linked: raw.linked === undefined ? sm === sc : raw.linked !== false && sm === sc,
+        triggers,
+    };
+}
+
 // ── Modes ─────────────────────────────────────────────────
 
 function createFixedMode(spec, instruction) {
@@ -253,7 +329,7 @@ function normalizeConfig(input, index) {
         if (config[key] === undefined) config[key] = configDefault(key, dialect);
     }
     if (typeof config.workflowJson !== 'string') config.workflowJson = '';
-    if (!Array.isArray(config.loraRules)) config.loraRules = [];
+    config.loraRules = (Array.isArray(config.loraRules) ? config.loraRules : []).map(normalizeLoraRule);
     config.modes = normalizeModes(config.modes, dialect);
     return config;
 }

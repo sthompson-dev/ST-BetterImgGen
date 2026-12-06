@@ -1,0 +1,362 @@
+// ============================================================
+// LoRA stack: which LoRAs apply to a prompt, what they add to it, and how
+// they are chained onto a ComfyUI workflow.
+//
+// Pure module, no SillyTavern imports, so it can be tested with
+// `node --test tests/lora-stack.test.js`.
+//
+// Each row of a config's `loraRules` is one LoRA in an ordered stack:
+//
+//   { id, model, on, mode: 'always' | 'keyword', keywords, sm, sc, linked, triggers }
+//
+// A row applies when it is switched on, has a LoRA chosen, and either runs in
+// `always` mode (style LoRAs, on for every image this config makes) or in
+// `keyword` mode with one of its keywords present in the prompt (scene LoRAs).
+//
+// Rows that apply are chained in array order onto the checkpoint's MODEL and
+// CLIP outputs, each at its own strength, and their trigger words are
+// prepended to the positive prompt. We inject the trigger words ourselves
+// rather than reading them back out of a loader node, so no particular node
+// pack or workflow wiring is required.
+// ============================================================
+
+import { splitLoraList } from './settings-model.js';
+
+/** Escape a string for literal use inside a RegExp. */
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Match `phrase` as a whole phrase, so a `cow` keyword does not fire on
+ * `cowboy`. Boundaries are "not a letter, digit or underscore" in the Unicode
+ * sense, which keeps non-Latin tags working.
+ */
+export function containsPhrase(haystack, phrase) {
+    if (!phrase) return false;
+    const boundary = '[^\\p{L}\\p{N}_]';
+    return new RegExp(`(^|${boundary})${escapeRegExp(phrase)}($|${boundary})`, 'iu').test(String(haystack ?? ''));
+}
+
+/** A finite strength, defaulting to 1.0 for anything unusable. */
+export function loraStrength(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 1.0;
+}
+
+/** The CLIP strength actually sent: a linked row drives both from `sm`. */
+export function loraClipStrength(rule) {
+    return rule?.linked ? loraStrength(rule.sm) : loraStrength(rule.sc);
+}
+
+/** The short name of a LoRA file, for headers and messages. */
+export function loraDisplayName(model) {
+    if (!model) return '— no LoRA chosen —';
+    return String(model).split(/[\\/]/).pop().replace(/\.safetensors$/i, '');
+}
+
+/** Does any of this row's keywords appear in the prompt as a whole phrase? */
+export function matchLoraKeywords(prompt, rule) {
+    const keywords = splitLoraList(rule?.keywords);
+    if (keywords.length === 0) return false;
+    return keywords.some(kw => containsPhrase(prompt, kw));
+}
+
+/**
+ * The rows that apply to this prompt, in stack order.
+ *
+ * A row with no LoRA chosen is skipped rather than sent to ComfyUI as an empty
+ * filename, which would fail the whole prompt.
+ */
+export function selectActiveLoras(rules, prompt) {
+    return (Array.isArray(rules) ? rules : []).filter((rule) => {
+        if (!rule || rule.on === false || !rule.model) return false;
+        if (rule.mode === 'keyword') return matchLoraKeywords(prompt, rule);
+        return true;
+    });
+}
+
+/**
+ * Prepend the trigger words of the applying rows to the prompt.
+ *
+ * Front rather than back: trigger words behave as style conditioning, which is
+ * where the rest of the prompt's style lives (`stylePrefix`). A trigger the
+ * prompt already contains is not added twice — the LLM may well have written
+ * it itself, and a duplicated tag silently doubles its weight.
+ */
+export function applyLoraTriggers(prompt, activeRules) {
+    const seen = new Set();
+    const additions = [];
+    for (const rule of activeRules || []) {
+        for (const trigger of splitLoraList(rule.triggers)) {
+            const key = trigger.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (containsPhrase(prompt, trigger)) continue;
+            additions.push(trigger);
+        }
+    }
+    if (additions.length === 0) return String(prompt ?? '');
+    return `${additions.join(', ')}, ${prompt}`;
+}
+
+/** One line per active row, for the console: `name @ 0.4/0.4 (always)`. */
+export function describeLoraStack(activeRules) {
+    return (activeRules || [])
+        .map(r => `${loraDisplayName(r.model)} @ ${loraStrength(r.sm)}/${loraClipStrength(r)} (${r.mode === 'keyword' ? 'triggered' : 'always'})`)
+        .join(' → ');
+}
+
+// ── Applying the stack to a workflow ──────────────────────
+//
+// Primary path: the workflow holds a PixaromaLoraLoader, and we rewrite the
+// LoRA list in its `LoraLoaderState` input. The node's own frontend keeps the
+// editable copy on `node.properties.loraLoaderState` and derives this one at
+// queue time; the extension POSTs straight to /prompt, so it writes this one.
+//
+// The shape must match the node's own `promptState()` EXACTLY:
+//
+//   { version, sep, cacheMode, loras: [{ name, on, sm, sc, triggers }] }
+//
+// Per-row ids and cosmetic preferences are deliberately absent. The node
+// strips them so that a colour pick cannot change its cache signature; adding
+// anything here would change that signature on every generation and reload
+// every LoRA each time, throwing away `cacheMode: "last"`.
+
+export const PIXAROMA_CLASS = 'PixaromaLoraLoader';
+export const PIXAROMA_STATE_INPUT = 'LoraLoaderState';
+const SUPPORTED_STATE_VERSION = 1;
+
+const CHECKPOINT_CLASSES = ['CheckpointLoaderSimple', 'CheckpointLoader'];
+
+/** The id of the workflow's PixaromaLoraLoader, or null. */
+export function findPixaromaNode(workflow) {
+    for (const [nodeId, node] of Object.entries(workflow || {})) {
+        if (node?.class_type === PIXAROMA_CLASS) return nodeId;
+    }
+    return null;
+}
+
+/**
+ * Parse the node's state. Returns the envelope and rows, or null when the
+ * state is missing or unreadable — the caller decides whether that is fatal.
+ */
+export function parsePixaromaState(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.loras)) return null;
+    return parsed;
+}
+
+/** One row in the node's own prompt shape. Nothing else may be added. */
+function stateRow(name, on, sm, sc, triggers) {
+    return { name, on, sm, sc, triggers };
+}
+
+/**
+ * Build the replacement state.
+ *
+ * Our rows come first, in panel order, because that order is the order the
+ * LoRAs are applied and the panel's ↑/↓ buttons are what set it. Rows already
+ * in the node that we do not manage are kept, switched off: they stay visible
+ * in ComfyUI for later use but cannot affect a generation.
+ */
+export function buildPixaromaState(previous, rules, activeRules) {
+    const active = new Set(activeRules.map(r => r.model));
+    const ours = (rules || []).filter(r => r && r.model);
+    const ourNames = new Set(ours.map(r => r.model));
+
+    const loras = ours.map(r => stateRow(
+        r.model,
+        active.has(r.model),
+        loraStrength(r.sm),
+        loraClipStrength(r),
+        splitLoraList(r.triggers),
+    ));
+
+    for (const row of (previous?.loras || [])) {
+        if (!row || typeof row.name !== 'string' || !row.name) continue;
+        if (ourNames.has(row.name)) continue;
+        loras.push(stateRow(row.name, false, row.sm ?? 1, row.sc ?? 1,
+            Array.isArray(row.triggers) ? row.triggers : []));
+    }
+
+    return {
+        version: previous?.version ?? SUPPORTED_STATE_VERSION,
+        sep: typeof previous?.sep === 'string' ? previous.sep : ', ',
+        cacheMode: typeof previous?.cacheMode === 'string' ? previous.cacheMode : 'last',
+        loras,
+    };
+}
+
+/**
+ * Rewrite the PixaromaLoraLoader's state in place.
+ * @returns {{ written: number, kept: number }}
+ */
+export function writePixaromaState(workflow, nodeId, rules, activeRules) {
+    const node = workflow[nodeId];
+    const previous = parsePixaromaState(node.inputs?.[PIXAROMA_STATE_INPUT]);
+
+    // An unreadable state is recoverable — we are about to replace the list
+    // anyway. An unexpected *version* is not: the fields we write may have
+    // moved, and a silently wrong stack is worse than a stopped generation.
+    if (previous && previous.version !== SUPPORTED_STATE_VERSION) {
+        throw new Error(
+            `The LoRA Loader node in this workflow reports state version ${previous.version}, `
+            + `but this extension only knows version ${SUPPORTED_STATE_VERSION}. Its format has `
+            + 'probably changed in a node-pack update. Update the extension, or switch the LoRA '
+            + 'rows off to generate without them.',
+        );
+    }
+
+    const state = buildPixaromaState(previous, rules, activeRules);
+    node.inputs = { ...node.inputs, [PIXAROMA_STATE_INPUT]: JSON.stringify(state) };
+    return {
+        written: state.loras.filter(r => r.on).length,
+        kept: state.loras.length,
+    };
+}
+
+// ── Fallback: our own LoraLoader chain ────────────────────
+//
+// Only for a workflow with no PixaromaLoraLoader in it. Chains plain
+// LoraLoader nodes onto the checkpoint and rewires whatever read it.
+
+function findCheckpointOutput(workflow, socket, fallbackIndex) {
+    for (const [nodeId, node] of Object.entries(workflow)) {
+        if (!CHECKPOINT_CLASSES.includes(node?.class_type)) continue;
+        const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+        for (let i = 0; i < outputs.length; i++) {
+            const out = outputs[i];
+            if (out === socket || (out && typeof out === 'object' && out.name === socket)) {
+                return { nodeId, outputIndex: i };
+            }
+        }
+        return { nodeId, outputIndex: fallbackIndex };
+    }
+    return null;
+}
+
+export function findModelOutputNode(workflow) {
+    return findCheckpointOutput(workflow, 'MODEL', 0);
+}
+
+export function findClipOutputNode(workflow) {
+    return findCheckpointOutput(workflow, 'CLIP', 1);
+}
+
+export function injectLoraChain(workflow, activeRules) {
+    if (!activeRules || activeRules.length === 0) return workflow;
+
+    const modelOutput = findModelOutputNode(workflow);
+    const clipOutput = findClipOutputNode(workflow);
+    if (!modelOutput || !clipOutput) {
+        const names = activeRules.map(r => loraDisplayName(r.model)).join(', ');
+        throw new Error(
+            `${activeRules.length} LoRA${activeRules.length === 1 ? '' : 's'} should apply (${names}), `
+            + 'but this workflow has neither a LoRA Loader node nor a CheckpointLoaderSimple / '
+            + 'CheckpointLoader to chain them onto. Switch those rows off, or load a workflow that '
+            + 'has one.',
+        );
+    }
+
+    let modelId = modelOutput.nodeId;
+    let modelIndex = modelOutput.outputIndex;
+    let clipId = clipOutput.nodeId;
+    let clipIndex = clipOutput.outputIndex;
+
+    const loraNodeIds = new Set();
+    activeRules.forEach((rule, i) => {
+        const loraId = `better-img-gen-lora-${i}`;
+        workflow[loraId] = {
+            class_type: 'LoraLoader',
+            inputs: {
+                lora_name: rule.model,
+                strength_model: loraStrength(rule.sm),
+                strength_clip: loraClipStrength(rule),
+                model: [modelId, modelIndex],
+                clip: [clipId, clipIndex],
+            },
+        };
+        loraNodeIds.add(loraId);
+        modelId = loraId;
+        modelIndex = 0;
+        clipId = loraId;
+        clipIndex = 1;
+    });
+
+    for (const [nodeId, node] of Object.entries(workflow)) {
+        if (loraNodeIds.has(nodeId) || !node?.inputs) continue;
+        for (const [inputName, inputValue] of Object.entries(node.inputs)) {
+            if (!Array.isArray(inputValue) || inputValue.length !== 2) continue;
+            const [srcNodeId, srcOutputIndex] = inputValue;
+            if (srcNodeId === modelOutput.nodeId && srcOutputIndex === modelOutput.outputIndex) {
+                node.inputs[inputName] = [modelId, modelIndex];
+            } else if (srcNodeId === clipOutput.nodeId && srcOutputIndex === clipOutput.outputIndex) {
+                node.inputs[inputName] = [clipId, clipIndex];
+            }
+        }
+    }
+    return workflow;
+}
+
+/**
+ * Put the stack into the workflow by whichever route it supports.
+ *
+ * Never both: a Pixaroma node left loading LoRAs while we also chain our own
+ * would apply every LoRA twice, at roughly double strength.
+ *
+ * @returns {{ mode: 'pixaroma'|'chain'|'none', applied: number, nodeId?: string }}
+ */
+export function applyLoraStack(workflow, rules, activeRules) {
+    const pixaromaId = findPixaromaNode(workflow);
+    if (pixaromaId) {
+        const { written } = writePixaromaState(workflow, pixaromaId, rules, activeRules);
+        return { mode: 'pixaroma', applied: written, nodeId: pixaromaId };
+    }
+    if (!activeRules || activeRules.length === 0) return { mode: 'none', applied: 0 };
+    injectLoraChain(workflow, activeRules);
+    return { mode: 'chain', applied: activeRules.length };
+}
+
+// ── Trigger-word suggestions ──────────────────────────────
+
+/**
+ * Tags that turn up in almost every anime LoRA's training set. They are
+ * subject matter, not trigger words, so they are never highlighted however
+ * often they appear.
+ */
+const COMMON_TAGS = new Set([
+    '1girl', 'solo', 'breasts', 'nipples', 'large breasts', 'smile', 'navel', 'underwear',
+    'bra', 'panties', 'thighs', 'looking at viewer', 'long hair', 'black hair', 'white hair',
+    'ass', 'blush', 'simple background', 'thighhighs', 'pantyhose', 'dark skin',
+    'dark-skinned female', 'thick thighs', 'hetero', 'penis', '1boy', 'jewelry', 'lips',
+    'watercolor', 'solo focus', 'nude', 'open mouth',
+]);
+
+/**
+ * Rank a LoRA's tag counts for the trigger-word dialog. A real trigger word is
+ * usually an invented token present on nearly every training image, so a tag is
+ * flagged `likely` when it is not common subject matter and appears on at least
+ * three quarters as many images as the most frequent tag does.
+ *
+ * `tags` is the descending `[tag, count]` list read from `ss_tag_frequency`.
+ *
+ * @returns {{tag: string, count: number, likely: boolean}[]}
+ */
+export function markLikelyTriggers(tags) {
+    const rows = (Array.isArray(tags) ? tags : [])
+        .map(entry => (Array.isArray(entry) ? entry : [entry, 0]))
+        .filter(([tag]) => typeof tag === 'string' && tag.trim() !== '')
+        .map(([tag, count]) => ({ tag: String(tag), count: Number(count) || 0 }));
+    const top = rows.reduce((max, r) => Math.max(max, r.count), 0);
+    return rows.map(r => ({
+        ...r,
+        likely: !COMMON_TAGS.has(r.tag.toLowerCase()) && top > 0 && r.count >= top * 0.75,
+    }));
+}

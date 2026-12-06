@@ -4,10 +4,10 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 
 ## Features
 
-- **Named Configurations** — Keep a full setup per image model (workflow, model, sampler, LoRA rules, prompt format, modes) and switch between them; edits are saved or reverted explicitly
+- **Named Configurations** — Keep a full setup per image model (workflow, model, sampler, LoRA stack, prompt format, modes) and switch between them; edits are saved or reverted explicitly
 - **Prompt Formats** — Each config asks the LLM for Danbooru tags or natural-language prompts
 - **Modes and Templates** — Each config has its own modes (Current Scene, Custom, No Context, Portraits, plus your own); a shared template library to start them from
-- **LoRA Auto-Loading** — Automatic LoRA injection triggered by prompt keywords
+- **LoRA Stack** — An ordered stack of LoRAs per config, each switched on or off with its own strength; style LoRAs stay always on while scene LoRAs fire on prompt keywords, and their trigger words are added to the prompt for you. Add LoRAs from a searchable list of what the server has, and pick trigger words from the tag frequencies read out of the LoRA file itself
 - **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
 - **Wand Menu** — Generate, configure and manage character tags from the extensions bar
@@ -32,6 +32,7 @@ SillyTavern/
 │                   ├── settings-model.js
 │                   ├── config-draft.js
 │                   ├── prompt-pipeline.js
+│                   ├── lora-stack.js
 │                   └── style.css
 ```
 
@@ -110,6 +111,7 @@ better-img-gen/
 ├── settings-model.js            — Settings shape, configs, v1 migration
 ├── config-draft.js              — Settings modal draft and config actions
 ├── prompt-pipeline.js           — Prompt replacement passes
+├── lora-stack.js                — LoRA selection, trigger words, LoRA Loader state
 ├── tests/                       — node --test tests/<file>.test.js
 ├── style.css                    — UI styles
 ├── st-betterimgen.cjs           — ST server plugin (ComfyUI proxy)

@@ -6,7 +6,7 @@
 // `node --test tests/config-draft.test.js`.
 //
 // Save model (Q11, option A):
-//   - Config panels (Generation / Modes / LoRA) edit a draft of the active
+//   - Config panels (Generation / Modes / LoRA Stack) edit a draft of the active
 //     config. Save commits it, Revert throws it away. Generation always reads
 //     the saved config.
 //   - The config name is not part of the draft: Rename applies at once.
@@ -14,6 +14,7 @@
 // ============================================================
 
 import { createConfig, makeId, DIALECTS, PER_CONFIG_KEYS } from './settings-model.js';
+import { loraDisplayName } from './lora-stack.js';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -230,8 +231,12 @@ export function missingServerValues(config, caches) {
     for (const field of SERVER_FIELDS) {
         if (isMissing(config[field.key], caches[field.cache])) missing.push({ label: field.label, value: config[field.key] });
     }
-    (config.loraRules || []).forEach((rule, i) => {
-        if (isMissing(rule?.model, caches.cachedLoRAs)) missing.push({ label: `LoRA rule ${i + 1}`, value: rule.model });
+    (config.loraRules || []).forEach((rule) => {
+        // Named, not numbered: a stack can be long, and "LoRA rule 14" tells
+        // the user nothing about which row to go and look at.
+        if (isMissing(rule?.model, caches.cachedLoRAs)) {
+            missing.push({ label: `LoRA ${loraDisplayName(rule.model)}`, value: rule.model });
+        }
     });
     return missing;
 }
