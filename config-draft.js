@@ -15,6 +15,7 @@
 
 import { createConfig, makeId, DIALECTS, PER_CONFIG_KEYS } from './settings-model.js';
 import { loraDisplayName } from './lora-stack.js';
+import { pruneConfigLinks } from './config-links.js';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -126,7 +127,13 @@ export function renameConfig(settings, id, name) {
     return config;
 }
 
-/** Delete, refused on the last config. If it was active, its neighbour becomes active. */
+/**
+ * Delete, refused on the last config. If it was active, its neighbour becomes
+ * active; any card links pointing at it go with it.
+ *
+ * @returns {{unlinked: string[]}} the cards that lost a link, by label, so the
+ *   caller can say so rather than leaving the user to find out later.
+ */
 export function deleteConfig(settings, id) {
     if (settings.configs.length <= 1) throw new Error('The last config cannot be deleted.');
     const index = settings.configs.findIndex(c => c.id === id);
@@ -135,6 +142,9 @@ export function deleteConfig(settings, id) {
     if (settings.activeConfigId === id) {
         settings.activeConfigId = settings.configs[Math.min(index, settings.configs.length - 1)].id;
     }
+    const { links, removed } = pruneConfigLinks(settings.configLinks, settings.configs.map(c => c.id));
+    settings.configLinks = links;
+    return { unlinked: removed };
 }
 
 // ── Modes (on the draft) ──────────────────────────────────

@@ -24,6 +24,10 @@ import {
     buildImageRecord, readImageRecord, changedRuleIds, removedFromConfig, stackDiffers,
     stackSummary, nextSeed, createSession, addAttempt, currentAttempt, selectAttempt,
 } from './image-workbench.js';
+import {
+    resolveLinkedConfigId, setConfigLink, clearConfigLink, normalizeConfigLinks,
+    buildLinkRows, countLiveLinks,
+} from './config-links.js';
 
 // ── Verify imports ───────────────────────────────────────
 console.log('[BetterImgGen] generateQuietPrompt imported:', typeof generateQuietPrompt);
@@ -198,6 +202,57 @@ function getSettings() {
 
 function saveSettings() {
     persistSettings();
+}
+
+// ── Card links ────────────────────────────────────────────
+//
+// Which config generates for the chat you are in. Resolved when the generate
+// dialog opens; `activeConfigId` is never written to, so a config you picked
+// by hand stays picked. Cards only — a group chat falls through to the active
+// config, as it did before links existed.
+
+function getConfigLinks() {
+    return normalizeConfigLinks(getStoredSettings().configLinks);
+}
+
+function writeConfigLinks(links) {
+    getStoredSettings().configLinks = links;
+    persistSettings();
+}
+
+/** The one card this chat is about, or null in a group chat or with no card. */
+function getLinkedCard(context = getContext()) {
+    if (!context || context.groupId) return null;
+    const characters = Array.isArray(context.characters) ? context.characters : [];
+    const card = characters[context.characterId];
+    return card?.avatar ? card : null;
+}
+
+/** A config by id, or null. */
+function configById(id) {
+    if (!id) return null;
+    return (getStoredSettings().configs || []).find(c => c.id === id) || null;
+}
+
+/** Settings as a view over one config, or over the active one when id is null. */
+function settingsFor(configId) {
+    return createSettingsView(getStoredSettings(), configId || null);
+}
+
+/**
+ * Which config should run for the chat that is open, and why.
+ *
+ * `linkedCard` is set only when a link decided it, so the UI can say what it
+ * followed rather than leaving the user to guess.
+ *
+ * @returns {{config: object, linkedCard: object|null}}
+ */
+function resolveConfigForChat() {
+    const card = getLinkedCard();
+    const linkedId = card ? resolveLinkedConfigId(getConfigLinks(), card.avatar) : null;
+    const linked = configById(linkedId);
+    if (linked) return { config: linked, linkedCard: card };
+    return { config: savedActiveConfig(), linkedCard: null };
 }
 
 // ── Extension Registration ────────────────────────────────
@@ -607,12 +662,12 @@ async function testConnection(comfyUrl) {
 }
 
 /** The saved workflow of the active config. Never the modal's unsaved draft. */
-function getWorkflowJson() {
-    let val = getSettings().workflowJson;
+function getWorkflowJson(s = getSettings()) {
+    let val = s.workflowJson;
     if (typeof val !== 'string') {
         console.warn('[BetterImgGen] workflowJson is not a string (type=' + typeof val + '), resetting to empty string.');
         val = '';
-        getSettings().workflowJson = '';
+        s.workflowJson = '';
     }
     return val.trim();
 }
@@ -1405,6 +1460,7 @@ function buildMediaAttachment(result) {
             basePrompt: result.basePrompt,
             rules: result.rules,
             seed: result.seed,
+            configId: result.configId,
         }),
     };
 }
@@ -1474,12 +1530,15 @@ async function renderPromptToImage(sdPrompt, s, options = {}) {
     // Decide the LoRA stack for this prompt, then add its trigger words. Both
     // read the prompt as the LLM wrote it: matching must not see the triggers
     // we are about to prepend, or one row's trigger could fire another row.
-    const rules = Array.isArray(options.loraRules) ? options.loraRules : getLoraRules();
+    // Both come from `s`, not from the ambient active config: `s` may be a
+    // view over a card's linked config, or over the config recorded on the
+    // image being re-rendered.
+    const rules = Array.isArray(options.loraRules) ? options.loraRules : (s.loraRules || []);
     const activeLoras = selectActiveLoras(rules, sdPrompt);
     const loraPrompt = applyLoraTriggers(sdPrompt, activeLoras);
     if (activeLoras.length) console.log('[BetterImgGen] LoRA stack:', describeLoraStack(activeLoras));
 
-    const workflowStr = getWorkflowJson();
+    const workflowStr = getWorkflowJson(s);
     if (!workflowStr) {
         throw new Error('No workflow JSON configured.');
     }
@@ -1535,6 +1594,7 @@ async function renderPromptToImage(sdPrompt, s, options = {}) {
         prompt: loraPrompt,
         basePrompt: sdPrompt,
         rules,
+        configId: options.configId || null,
         seed: actualSeed,
         negative: s.negativePrompt || '',
         width: s.width,
@@ -1573,7 +1633,11 @@ async function onImageSwiped({ message, element, direction }) {
         return;
     }
 
-    const s = getSettings();
+    // A re-render follows the image, not the chat: the card's link may have
+    // changed since, and the image may predate the link entirely.
+    const previous = media[index] || {};
+    const record = readImageRecord(previous, { rules: getLoraRules() });
+    const s = settingsFor(record.configId);
     if (!s.comfyuiUrl) {
         toastr.error('Please configure the ComfyUI URL in settings first.');
         return;
@@ -1581,7 +1645,6 @@ async function onImageSwiped({ message, element, direction }) {
 
     // Offer the prompt that produced the image on screen, so the user can
     // adjust it rather than re-rolling the same thing.
-    const previous = media[index] || {};
     const edited = await showPromptEditor(previous.title || '');
     if (edited === null) return;
 
@@ -1589,7 +1652,12 @@ async function onImageSwiped({ message, element, direction }) {
     toastr.info('Generating...');
 
     try {
-        const result = await renderPromptToImage(edited, s);
+        // The stack recorded on the image, so a swipe reproduces what it was
+        // rather than what the config holds today.
+        const result = await renderPromptToImage(edited, s, {
+            loraRules: record.stack,
+            configId: record.configId,
+        });
 
         message.extra.media.push(buildMediaAttachment(result));
         message.extra.media_index = message.extra.media.length - 1;
@@ -1654,8 +1722,7 @@ function openImageWorkbench(messageId) {
     const index = typeof message.extra.media_index === 'number' ? message.extra.media_index : 0;
     const attachment = media[index] || media[0];
 
-    const s = getSettings();
-    const state = readImageRecord(attachment, { rules: getLoraRules(), seed: s.seed });
+    const state = readImageRecord(attachment, { rules: getLoraRules(), seed: getSettings().seed });
 
     const session = createSession({
         basePrompt: state.basePrompt,
@@ -1681,11 +1748,23 @@ function openImageWorkbench(messageId) {
         negative: attachment.negative || '',
     });
 
-    workbench = { messageId, session, recorded: state.recorded, busy: false, $el: null };
+    // The config that made this image, so Regenerate uses its workflow and
+    // model, and Save writes the stack back where it came from. Falls back to
+    // the active one for an image with no record, or whose config is gone.
+    const config = configById(state.configId) || savedActiveConfig();
+
+    workbench = {
+        messageId,
+        session,
+        recorded: state.recorded,
+        configId: config?.id || null,
+        busy: false,
+        $el: null,
+    };
 
     document.body.insertAdjacentHTML('beforeend', workbenchHtml());
     workbench.$el = $(`#${WORKBENCH_ID}`).dialog({
-        title: 'Edit Image',
+        title: `Edit Image — ${config?.name || 'no config'}`,
         width: Math.min(1120, Math.max(820, window.innerWidth - 80)),
         height: Math.min(760, Math.max(560, window.innerHeight - 80)),
         modal: true,
@@ -1849,12 +1928,17 @@ function workbenchRow(rule, i, len, prompt, changed) {
     `;
 }
 
+/** The config this image was made with, falling back to the active one. */
+function workbenchConfig() {
+    return configById(workbench?.configId) || savedActiveConfig();
+}
+
 function renderWorkbench() {
     if (!workbench) return;
     const { session } = workbench;
     const draft = session.draft;
     const attempt = currentAttempt(session);
-    const saved = savedActiveConfig()?.loraRules || [];
+    const saved = workbenchConfig()?.loraRules || [];
     const changed = changedRuleIds(draft.stack, saved);
 
     // Image and caption
@@ -1938,7 +2022,8 @@ function renderWorkbench() {
 function refreshWorkbenchState() {
     if (!workbench) return;
     const draft = workbench.session.draft;
-    const saved = savedActiveConfig()?.loraRules || [];
+    const config = workbenchConfig();
+    const saved = config?.loraRules || [];
     const changed = changedRuleIds(draft.stack, saved);
 
     // What the stack contributes to the prompt, as it currently reads.
@@ -1976,8 +2061,12 @@ function refreshWorkbenchState() {
     const differs = stackDiffers(draft.stack, saved);
     dirty.classList.toggle('clean', !differs);
     dirty.textContent = differs
-        ? `● stack differs from "${savedActiveConfig()?.name || 'the config'}"`
-        : 'Stack matches the saved config';
+        ? `● stack differs from "${config?.name || 'the config'}"`
+        : `Stack matches "${config?.name || 'the config'}"`;
+    // The button names the config recorded on the image, not whatever is
+    // active: a stack tuned here belongs where the image came from.
+    document.getElementById('bimg-wb-save-stack').textContent =
+        `Save stack to "${config?.name || 'config'}"…`;
 }
 
 /** Hide the rows whose LoRA does not match what is typed in the filter box. */
@@ -2117,7 +2206,9 @@ async function workbenchRegenerate() {
         toastr.warning('A generation is already in progress.');
         return;
     }
-    const s = getSettings();
+    // The image's own config: its workflow, model and size, not the active
+    // config's, which may be set up for something else entirely.
+    const s = settingsFor(workbench.configId);
     if (!s.comfyuiUrl) {
         toastr.error('Please configure the ComfyUI URL in settings first.');
         return;
@@ -2132,6 +2223,7 @@ async function workbenchRegenerate() {
         const seed = nextSeed(draft.seed, draft.locked);
         const result = await renderPromptToImage(draft.basePrompt, s, {
             loraRules: draft.stack,
+            configId: workbench.configId,
             seed,
             store: false,
         });
@@ -2183,6 +2275,7 @@ async function workbenchAccept() {
             prompt: attempt.prompt,
             basePrompt: attempt.basePrompt,
             rules: attempt.stack,
+            configId: workbench.configId,
             seed: attempt.seed,
             negative: attempt.negative,
             width: attempt.width,
@@ -2230,8 +2323,8 @@ function workbenchSaveStack() {
         toastr.warning('Close the settings modal first — it is holding its own copy of this config.');
         return;
     }
-    const stored = getStoredSettings();
-    const config = getActiveConfig(stored);
+    // Where the image came from, not what happens to be active.
+    const config = workbenchConfig();
     if (!config) return;
 
     const stack = workbench.session.draft.stack;
@@ -2335,22 +2428,25 @@ let generationHistory = [];
  * @param {string} modeId Stable id of a mode in the active config.
  * @param {{characterName?: string, freeText?: string}} inputs What the mode asked the user for.
  */
-async function generateImage(modeId, inputs = {}) {
+async function generateImage(modeId, inputs = {}, configId = null) {
     if (isGenerationRunning) {
         toastr.warning('A generation is already in progress.');
         return;
     }
 
-    const s = getSettings();
+    // The config the dialog resolved — a card's link, or the active one. Every
+    // per-config value below is read through this view, so a linked config
+    // brings its own workflow, model and LoRA stack with it.
+    const config = configById(configId) || savedActiveConfig();
+    const s = settingsFor(config?.id);
     if (!s.comfyuiUrl) {
         toastr.error('Please configure the ComfyUI URL in settings first.');
         return;
     }
 
-    const config = getActiveConfig(getStoredSettings());
     const mode = config?.modes.find(m => m.id === modeId);
     if (!mode) {
-        toastr.error('That mode no longer exists in the active config.');
+        toastr.error(`That mode no longer exists in "${config?.name || 'this config'}".`);
         return;
     }
     const missing = missingModeInput(mode, inputs);
@@ -2396,7 +2492,7 @@ async function generateImage(modeId, inputs = {}) {
         }
 
         // 5. Render it: LoRA matching, workflow, ComfyUI, stored image
-        const result = await renderPromptToImage(sdPrompt, s);
+        const result = await renderPromptToImage(sdPrompt, s, { configId: config?.id || null });
 
         // 6. Post it to chat as a native media message
         await postImageToChat(result);
@@ -2572,8 +2668,14 @@ function openTagGenerationDialog(presetName = '') {
  * @param {string} preselectedModeId Mode to select when the dialog opens.
  */
 function showGenerateImageDialog(preselectedModeId = '') {
-    const config = getActiveConfig(getStoredSettings());
+    // Resolved here, once, and used for the mode list as well as the
+    // generation: modes belong to a config, so listing the active config's
+    // modes while a linked config runs would offer modes it does not have.
+    const { config, linkedCard } = resolveConfigForChat();
     const modes = config?.modes || [];
+    const source = linkedCard
+        ? `linked to ${escapeHtml(linkedCard.name || linkedCard.avatar)}`
+        : 'active config';
     const modeOptions = modes.map(m =>
         `<option value="${escapeHtml(m.id)}"${m.id === preselectedModeId ? ' selected' : ''}>${escapeHtml(m.name)}</option>`
     ).join('');
@@ -2586,6 +2688,9 @@ function showGenerateImageDialog(preselectedModeId = '') {
                     <div id="better-img-gen-generate-config" style="color:#d4c4a8;font-weight:bold;">
                         ${escapeHtml(config?.name || '')}
                         <span style="color:#8a7a60;font-weight:normal;">(${escapeHtml(config?.dialect || '')})</span>
+                        <div style="color:${linkedCard ? '#e08a4e' : '#8a7a60'};font-weight:normal;font-size:11px;">
+                            ${source}
+                        </div>
                     </div>
                 </div>
                 <div class="better-img-gen-field" style="margin-bottom:12px;">
@@ -2646,7 +2751,9 @@ function showGenerateImageDialog(preselectedModeId = '') {
         }
 
         dlg.dialog('close');
-        await generateImage(mode.id, inputs);
+        // The config resolved when this dialog opened, not whatever is active
+        // by the time the button is pressed.
+        await generateImage(mode.id, inputs, config?.id || null);
     });
 }
 
@@ -2920,8 +3027,15 @@ function wireConfigBar($modal) {
                 case 'delete': {
                     const lost = draftIsDirty() ? ' Its unsaved changes are lost too.' : '';
                     if (!confirm(`Delete the config "${active.name}"? This cannot be undone.${lost}`)) return;
-                    deleteConfig(s, active.id);
+                    const { unlinked } = deleteConfig(s, active.id);
                     toastr.success(`Deleted "${active.name}".`);
+                    // Say which cards lost a link rather than leaving the user
+                    // to discover it the next time they generate.
+                    if (unlinked.length) {
+                        toastr.info(`${unlinked.join(', ')} ${unlinked.length === 1 ? 'is' : 'are'} `
+                            + 'no longer linked to a config.');
+                        refreshCharactersPanel();
+                    }
                     break;
                 }
                 default:
@@ -3389,6 +3503,8 @@ function wireCharacterPanelEvents() {
     if (genPrompt) {
         genPrompt.addEventListener('input', () => saveCharacterTagGenPrompt(genPrompt.value));
     }
+
+    wireCardLinks();
 
     // Character: Save Tags
     document.querySelectorAll('.better-img-gen-char-tags-save').forEach(btn => {
@@ -4049,6 +4165,7 @@ function buildCharactersPanel() {
             <div class="better-img-gen-section-subtitle">LLM instruction used when auto-generating SD tags for a character.</div>
             <textarea class="better-img-gen-textarea" id="better-img-gen-char-tag-gen-prompt" rows="3">${escapeHtml(s.characterTagGenPrompt)}</textarea>
         </div>
+        ${buildCardLinksSection()}
         <div class="better-img-gen-section">
             <div class="better-img-gen-section-title">👤 Character SD Tags</div>
             <div class="better-img-gen-section-subtitle">Per-character Stable Diffusion tags, swapped in for [[Name]] by Danbooru-tag configs.</div>
@@ -4057,6 +4174,209 @@ function buildCharactersPanel() {
             </div>
         </div>
     `;
+}
+
+// ── Card links section (Characters panel) ─────────────────
+//
+// Which config generates for a given card's chats. Universal data, so it
+// commits on change like the rest of this panel — there is no draft here.
+//
+// Keyed by avatar filename while the tag store above is keyed by name, which
+// is why they are two lists rather than one: a card is a card, and a character
+// may have tags without having a card at all.
+
+/** The user's whole card library, as `{ avatar, name }`. */
+function getCardLibrary() {
+    const characters = getContext()?.characters;
+    return (Array.isArray(characters) ? characters : [])
+        .filter(c => c && typeof c.avatar === 'string' && c.avatar)
+        .map(c => ({ avatar: c.avatar, name: c.name || c.avatar }));
+}
+
+/**
+ * A card's picture, with its initial behind it. The host serves avatars from
+ * /thumbnail; if that path ever moves, the image removes itself and the
+ * initial is what shows, so a row is never blank.
+ */
+function cardAvatarHtml(row) {
+    const initial = escapeHtml(String(row.name || '?').trim().charAt(0).toUpperCase() || '?');
+    if (row.dangling) {
+        return `<span class="better-img-gen-link-avatar missing">?</span>`;
+    }
+    const src = `/thumbnail?type=avatar&file=${encodeURIComponent(row.avatar)}`;
+    return `<span class="better-img-gen-link-avatar">${initial}`
+        + `<img src="${escapeHtml(src)}" alt="" onerror="this.remove()"></span>`;
+}
+
+function cardLinkRowHtml(row, configs) {
+    const options = ['<option value="">— no link —</option>']
+        .concat(configs.map(c =>
+            `<option value="${escapeHtml(c.id)}"${c.id === row.configId ? ' selected' : ''}>`
+            + `${escapeHtml(c.name)}</option>`))
+        .join('');
+    const linkedName = configs.find(c => c.id === row.configId)?.name || row.configId;
+
+    return `
+        <div class="better-img-gen-link-row${row.configId ? ' linked' : ''}${row.dangling ? ' dangling' : ''}"
+             data-avatar="${escapeHtml(row.avatar)}">
+            ${cardAvatarHtml(row)}
+            <span class="better-img-gen-link-name">
+                <span class="n">${escapeHtml(row.name)}</span>
+                <span class="f">${escapeHtml(row.dangling ? 'linked card not in your library' : row.avatar)}</span>
+            </span>
+            ${row.here ? '<span class="better-img-gen-link-badge">in this chat</span>' : ''}
+            ${row.dangling
+                ? `<span class="better-img-gen-link-gone">${escapeHtml(linkedName)}</span>
+                   <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-danger"
+                           data-link-action="drop">✕ Remove link</button>`
+                : `<select class="better-img-gen-select" data-link-action="set">${options}</select>`}
+        </div>`;
+}
+
+function buildCardLinksSection() {
+    const stored = getStoredSettings();
+    const configs = stored.configs || [];
+    const links = getConfigLinks();
+    const library = getCardLibrary();
+    const here = getLinkedCard();
+    const rows = buildLinkRows(library, links, here ? [here.avatar] : [], true);
+    const live = countLiveLinks(links, library);
+    const dangling = rows.filter(r => r.dangling).length;
+
+    return `
+        <div class="better-img-gen-section">
+            <div class="better-img-gen-section-title">🔗 Card Links</div>
+            <div class="better-img-gen-section-subtitle">
+                A linked card decides which config the generate dialog opens with in its chats. Nothing is
+                switched behind your back — the active config stays where you left it, and a card with no
+                link uses it, as do group chats.
+            </div>
+            <div class="better-img-gen-filterbar">
+                <span class="better-img-gen-link-count">
+                    <b>${live}</b> linked, plus the card in this chat${dangling ? ` · <b>${dangling}</b> dangling` : ''}
+                </span>
+                <button class="better-img-gen-btn better-img-gen-btn-small"
+                        id="better-img-gen-link-card">+ Link a card…</button>
+            </div>
+            <div id="better-img-gen-link-list">
+                ${rows.length
+                    ? rows.map(r => cardLinkRowHtml(r, configs)).join('')
+                    : '<p style="color:#8a7a60;">No cards linked yet. Press "+ Link a card" to pick one.</p>'}
+            </div>
+        </div>`;
+}
+
+/**
+ * Card links commit on change, like everything else on this panel. The whole
+ * section is redrawn after a write so the counts, the ordering and the
+ * dangling block stay true to what was just saved.
+ */
+function wireCardLinks() {
+    const list = document.getElementById('better-img-gen-link-list');
+    if (!list) return;
+
+    list.addEventListener('change', (event) => {
+        if (event.target.dataset.linkAction !== 'set') return;
+        const row = event.target.closest('.better-img-gen-link-row');
+        const avatar = row?.dataset.avatar;
+        if (!avatar) return;
+        const name = getCardLibrary().find(c => c.avatar === avatar)?.name || avatar;
+        const configId = event.target.value;
+
+        writeConfigLinks(configId
+            ? setConfigLink(getConfigLinks(), avatar, configId, name)
+            : clearConfigLink(getConfigLinks(), avatar));
+        toastr.success(configId
+            ? `${name} will generate with "${configById(configId)?.name}".`
+            : `${name} is no longer linked.`);
+        refreshCharactersPanel();
+    });
+
+    list.addEventListener('click', (event) => {
+        if (event.target.dataset.linkAction !== 'drop') return;
+        const avatar = event.target.closest('.better-img-gen-link-row')?.dataset.avatar;
+        if (!avatar) return;
+        writeConfigLinks(clearConfigLink(getConfigLinks(), avatar));
+        toastr.info('Dangling link removed. Link the re-imported card instead.');
+        refreshCharactersPanel();
+    });
+
+    document.getElementById('better-img-gen-link-card')?.addEventListener('click', async () => {
+        const library = getCardLibrary();
+        if (!library.length) {
+            toastr.warning('No character cards found to link.');
+            return;
+        }
+        const avatar = await askCardToLink();
+        if (!avatar) return;
+        const name = library.find(c => c.avatar === avatar)?.name || avatar;
+        const active = savedActiveConfig();
+        writeConfigLinks(setConfigLink(getConfigLinks(), avatar, active.id, name));
+        toastr.success(`${name} linked to "${active.name}". Change it on the row if that is not the one.`);
+        refreshCharactersPanel();
+    });
+}
+
+/** The card picker: everything in the library that is not already linked. */
+function askCardToLink() {
+    return new Promise(resolve => {
+        const linked = new Set(Object.keys(getConfigLinks()));
+        const library = getCardLibrary().filter(c => !linked.has(c.avatar));
+
+        const rowsFor = (filter) => {
+            const q = String(filter || '').trim().toLowerCase();
+            const shown = library.filter(c => !q || c.name.toLowerCase().includes(q));
+            if (!shown.length) {
+                return `<div class="better-img-gen-pick-empty">${library.length
+                    ? 'No card matches that search.'
+                    : 'Every card in your library is already linked.'}</div>`;
+            }
+            return shown.map(c => `
+                <label class="better-img-gen-pick">
+                    <input type="radio" name="bimg-card-pick" value="${escapeHtml(c.avatar)}">
+                    <span>${escapeHtml(c.name)}</span>
+                    <span class="better-img-gen-pick-note">${escapeHtml(c.avatar)}</span>
+                </label>`).join('');
+        };
+
+        const $dlg = $(`
+            <div class="better-img-gen-dialog">
+                <div class="better-img-gen-field-hint" style="margin:0 0 9px;">
+                    Pick a card. It starts linked to the active config — change it on the row afterwards.
+                </div>
+                <input type="text" class="better-img-gen-input" id="better-img-gen-card-search"
+                       placeholder="Search your cards…" style="margin-bottom:9px;">
+                <div class="better-img-gen-picklist" id="better-img-gen-card-list">${rowsFor('')}</div>
+            </div>
+        `).appendTo('body');
+
+        let chosen = null;
+        $dlg.on('input', '#better-img-gen-card-search', function () {
+            $dlg.find('#better-img-gen-card-list').html(rowsFor(this.value));
+        });
+
+        $dlg.dialog({
+            title: 'Link a card to a config',
+            modal: true,
+            width: 520,
+            height: 480,
+            buttons: [
+                {
+                    text: 'Link',
+                    click: () => {
+                        chosen = $dlg.find('input[name="bimg-card-pick"]:checked').val() || null;
+                        $dlg.dialog('close');
+                    },
+                },
+                { text: 'Cancel', click: () => $dlg.dialog('close') },
+            ],
+            close: () => {
+                $dlg.dialog('destroy').remove();
+                resolve(chosen);
+            },
+        });
+        $dlg.find('#better-img-gen-card-search').trigger('focus');
+    });
 }
 
 function buildServerPanel() {

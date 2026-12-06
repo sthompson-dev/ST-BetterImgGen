@@ -176,3 +176,27 @@ test('selecting an attempt that is not there changes nothing', () => {
     assert.equal(selectAttempt(session, 5), null);
     assert.equal(session.current, 0);
 });
+
+// ── Which config made the image ─────────────────────────
+
+test('a record names the config that rendered the image', () => {
+    const record = buildImageRecord({ basePrompt: 'p', rules: stack(), seed: 7, configId: 'cfg_anime' });
+    assert.equal(record.configId, 'cfg_anime');
+
+    const read = readImageRecord({ bimgRecord: record });
+    assert.equal(read.configId, 'cfg_anime', 'a re-render follows the image, not the chat');
+});
+
+test('a record made before configs were noted reads as no config', () => {
+    for (const given of [undefined, null, '', 42]) {
+        assert.equal(buildImageRecord({ basePrompt: 'p', rules: [], seed: 1, configId: given }).configId, null);
+    }
+    const stale = { v: RECORD_VERSION, basePrompt: 'p', seed: 1, stack: [] };
+    assert.equal(readImageRecord({ bimgRecord: stale }).configId, null);
+});
+
+test('an unrecorded image falls through to the active config', () => {
+    const read = readImageRecord({ title: 'andilf, 1girl' }, { rules: stack() });
+    assert.equal(read.recorded, false);
+    assert.equal(read.configId, null, 'no record means no config either');
+});

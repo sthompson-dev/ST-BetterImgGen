@@ -177,3 +177,23 @@ test('Q21: missingServerValues reports only against non-empty lists', () => {
         { label: 'LoRA gone', value: 'gone.safetensors' },
     ]);
 });
+
+test('deleting a config unlinks the cards that pointed at it', () => {
+    const s = fresh();
+    const second = addConfig(s, { name: 'Photoreal', dialect: 'prose' });
+    const first = s.configs.find(c => c.id !== second.id);
+    s.configLinks = {
+        'celeste.png': { configId: second.id, label: 'Celeste' },
+        'mira.png': { configId: first.id, label: 'Mira' },
+    };
+
+    const { unlinked } = deleteConfig(s, second.id);
+    assert.deepEqual(unlinked, ['Celeste'], 'reported by label so the user is told who lost one');
+    assert.deepEqual(Object.keys(s.configLinks), ['mira.png']);
+});
+
+test('deleting a config with no links attached reports none', () => {
+    const s = fresh();
+    const second = addConfig(s, { name: 'Second', dialect: 'tags' });
+    assert.deepEqual(deleteConfig(s, second.id).unlinked, []);
+});

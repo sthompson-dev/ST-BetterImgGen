@@ -9,7 +9,10 @@
 //   Config = { id, name, dialect: 'tags' | 'prose', <per-config keys>, modes: [Mode] }
 //   Mode   = { id, name, instruction, fixedKey, needsCharacter, needsFreeText, usesChatContext }
 //   Lora   = { id, model, on, mode: 'always' | 'keyword', keywords, sm, sc, linked, triggers }
+//   configLinks = { "<card avatar filename>": { configId, label } }
 // ============================================================
+
+import { normalizeConfigLinks, pruneConfigLinks } from './config-links.js';
 
 export const SETTINGS_VERSION = 2;
 
@@ -128,6 +131,10 @@ const UNIVERSAL_DEFAULTS = {
     // Character store
     characterTagGenPrompt: 'The source material below may describe several characters. Generate Stable Diffusion tags describing the visual appearance of the target character only: physical features, hair, eyes, build, clothing, and expression. Ignore every other character. Return only the comma-separated tags, no explanation.',
     characterTags: {},
+
+    // Which config generates for a given character card, keyed by the card's
+    // avatar filename. See config-links.js.
+    configLinks: {},
 
     // Cached ComfyUI data
     cachedModels: [],
@@ -405,6 +412,13 @@ export function normalizeSettings(input) {
 
     if (!raw.configs.some(c => c.id === raw.activeConfigId)) raw.activeConfigId = raw.configs[0].id;
 
+    // A link to a config that is not here any more cannot resolve, and leaving
+    // it would let a future config inherit it if an id were ever reused.
+    raw.configLinks = pruneConfigLinks(
+        normalizeConfigLinks(raw.configLinks),
+        raw.configs.map(c => c.id),
+    ).links;
+
     raw._version = SETTINGS_VERSION;
     return { settings: raw, migrated };
 }
@@ -423,30 +437,51 @@ export function isPerConfigKey(key) {
 const views = new WeakMap();
 
 /**
- * A view over the stored settings that reads and writes per-config keys on the
- * active config and everything else at the top level. Lets existing callers
- * keep using `getSettings().model` while the data lives in configs.
+ * A view over the stored settings that reads and writes per-config keys on one
+ * config and everything else at the top level. Lets existing callers keep
+ * using `getSettings().model` while the data lives in configs.
+ *
+ * With no `configId` the config is the active one, as it always was. With one,
+ * the view reads that config instead — which is what lets a generation run
+ * through a card's linked config without `activeConfigId` being touched, and
+ * what lets a re-render follow the config recorded on its image.
+ *
+ * A named config that has since been deleted falls back to the active one
+ * rather than yielding undefined for every per-config key.
  */
-export function createSettingsView(settings) {
-    if (views.has(settings)) return views.get(settings);
+export function createSettingsView(settings, configId = null) {
+    let byConfig = views.get(settings);
+    if (!byConfig) {
+        byConfig = new Map();
+        views.set(settings, byConfig);
+    }
+    const key = configId || '';
+    if (byConfig.has(key)) return byConfig.get(key);
+
+    const pick = (target) => {
+        if (!configId) return getActiveConfig(target);
+        const configs = Array.isArray(target?.configs) ? target.configs : [];
+        return configs.find(c => c.id === configId) || getActiveConfig(target);
+    };
+
     const view = new Proxy(settings, {
-        get(target, key, receiver) {
-            if (isPerConfigKey(key)) return getActiveConfig(target)?.[key];
-            return Reflect.get(target, key, receiver);
+        get(target, k, receiver) {
+            if (isPerConfigKey(k)) return pick(target)?.[k];
+            return Reflect.get(target, k, receiver);
         },
-        set(target, key, value, receiver) {
-            if (isPerConfigKey(key)) {
-                const config = getActiveConfig(target);
+        set(target, k, value, receiver) {
+            if (isPerConfigKey(k)) {
+                const config = pick(target);
                 if (!config) return false;
-                config[key] = value;
+                config[k] = value;
                 return true;
             }
-            return Reflect.set(target, key, value, receiver);
+            return Reflect.set(target, k, value, receiver);
         },
-        has(target, key) {
-            return isPerConfigKey(key) || Reflect.has(target, key);
+        has(target, k) {
+            return isPerConfigKey(k) || Reflect.has(target, k);
         },
     });
-    views.set(settings, view);
+    byConfig.set(key, view);
     return view;
 }

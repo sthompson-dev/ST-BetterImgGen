@@ -1478,3 +1478,116 @@
     background: #2b2318;
     color: #f0dcc0;
 }
+
+/* ── Card links (Characters panel) ─────────────────────── */
+/*
+ * One row per card: which config generates for its chats. Keyed by the card's
+ * avatar filename, which is shown under the name so the key is never a
+ * mystery — two cards can share a name, and names get edited.
+ */
+
+.better-img-gen-link-count {
+    flex: 1;
+    font-size: 11px;
+    color: #8a7a60;
+}
+
+.better-img-gen-link-count b {
+    color: #e08a4e;
+    font-weight: normal;
+}
+
+.better-img-gen-link-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 9px;
+    margin-bottom: 5px;
+    background: #2f2a26;
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+}
+
+.better-img-gen-link-row.linked {
+    border-left: 2px solid #e08a4e;
+}
+
+.better-img-gen-link-row.dangling {
+    background: #2b2318;
+    border-color: #5a4028;
+}
+
+.better-img-gen-link-avatar {
+    position: relative;
+    flex: 0 0 30px;
+    width: 30px;
+    height: 30px;
+    border-radius: 3px;
+    overflow: hidden;
+    background: #5a4a3a;
+    color: #f0dcc0;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.better-img-gen-link-avatar img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.better-img-gen-link-avatar.missing {
+    background: none;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+    font-weight: normal;
+}
+
+.better-img-gen-link-name {
+    flex: 1;
+    min-width: 0;
+}
+
+.better-img-gen-link-name .n,
+.better-img-gen-link-name .f {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-link-name .n {
+    color: #f0dcc0;
+}
+
+.better-img-gen-link-name .f {
+    font-size: 10px;
+    color: #8a7a60;
+}
+
+.better-img-gen-link-badge {
+    font-size: 9px;
+    padding: 1px 6px;
+    border-radius: 2px;
+    border: 1px solid #e08a4e;
+    background: #2b2318;
+    color: #e08a4e;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    white-space: nowrap;
+}
+
+.better-img-gen-link-gone {
+    font-size: 11px;
+    color: #d8b060;
+    white-space: nowrap;
+}
+
+.better-img-gen-link-row .better-img-gen-select {
+    flex: 0 0 210px;
+    width: 210px;
+}

@@ -50,11 +50,15 @@ function trimRule(rule) {
  * At roughly 90 bytes a row this costs about a kilobyte per image in the chat
  * file, which is small beside the image itself.
  */
-export function buildImageRecord({ basePrompt, rules, seed }) {
+export function buildImageRecord({ basePrompt, rules, seed, configId }) {
     return {
         v: RECORD_VERSION,
         basePrompt: String(basePrompt ?? ''),
         seed: Number.isFinite(Number(seed)) ? Number(seed) : -1,
+        // Which config rendered it. A re-render follows the image, not the
+        // chat: the card's link may have changed, or the image may have been
+        // made under a config that is no longer active.
+        configId: typeof configId === 'string' && configId ? configId : null,
         stack: (Array.isArray(rules) ? rules : []).map(trimRule),
     };
 }
@@ -89,6 +93,8 @@ export function readImageRecord(attachment, fallback = {}) {
             // screen warns that its triggers are already baked in.
             basePrompt: String(attachment?.title ?? fallback.prompt ?? ''),
             seed: Number.isFinite(Number(attachment?.seed)) ? Number(attachment.seed) : -1,
+            // No record means no config either: fall through to the active one.
+            configId: null,
             stack: (Array.isArray(fallback.rules) ? fallback.rules : []).map(trimRule),
         };
     }
@@ -97,6 +103,7 @@ export function readImageRecord(attachment, fallback = {}) {
         recorded: true,
         basePrompt: String(record.basePrompt ?? ''),
         seed: Number.isFinite(Number(record.seed)) ? Number(record.seed) : -1,
+        configId: typeof record.configId === 'string' && record.configId ? record.configId : null,
         stack: record.stack.map(trimRule),
     };
 }

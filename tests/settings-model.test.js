@@ -209,3 +209,68 @@ test('the settings view routes per-config keys to the active config', () => {
     assert.equal(view.steps, 20);
     assert.equal(createSettingsView(settings), view, 'one view per stored object');
 });
+
+// ── Card links and per-config views ───────────────────────
+
+test('a view can read a config other than the active one', () => {
+    const { settings } = normalizeSettings({});
+    const first = getActiveConfig(settings);
+    first.model = 'illustrious.safetensors';
+    first.steps = 28;
+
+    const second = createConfig({ name: 'Photoreal', dialect: 'prose' });
+    second.model = 'flux1-dev.safetensors';
+    second.steps = 20;
+    settings.configs.push(second);
+
+    const linked = createSettingsView(settings, second.id);
+    assert.equal(linked.model, 'flux1-dev.safetensors');
+    assert.equal(linked.steps, 20);
+    // The active config is untouched by reading through the other view.
+    assert.equal(settings.activeConfigId, first.id);
+    assert.equal(createSettingsView(settings).model, 'illustrious.safetensors');
+
+    assert.equal(createSettingsView(settings, second.id), linked, 'one view per config per store');
+    assert.notEqual(createSettingsView(settings), linked);
+});
+
+test('a view over a config that has gone falls back to the active one', () => {
+    const { settings } = normalizeSettings({});
+    getActiveConfig(settings).model = 'illustrious.safetensors';
+    const ghost = createSettingsView(settings, 'cfg_that_never_existed');
+    assert.equal(ghost.model, 'illustrious.safetensors');
+});
+
+test('writing through a named view lands on that config', () => {
+    const { settings } = normalizeSettings({});
+    const second = createConfig({ name: 'Second' });
+    settings.configs.push(second);
+
+    createSettingsView(settings, second.id).steps = 44;
+    assert.equal(second.steps, 44);
+    assert.notEqual(getActiveConfig(settings).steps, 44, 'the active config is left alone');
+});
+
+test('settings start with an empty card-link map', () => {
+    const { settings } = normalizeSettings({});
+    assert.deepEqual(settings.configLinks, {});
+});
+
+test('links to configs that are not in the store are dropped on load', () => {
+    const { settings } = normalizeSettings({});
+    const live = getActiveConfig(settings).id;
+    const reloaded = normalizeSettings({
+        ...settings,
+        configLinks: {
+            'celeste.png': { configId: live, label: 'Celeste' },
+            'ghost.png': { configId: 'cfg_deleted', label: 'Ghost' },
+        },
+    }).settings;
+    assert.deepEqual(Object.keys(reloaded.configLinks), ['celeste.png']);
+});
+
+test('a malformed card-link map does not survive a load', () => {
+    for (const bad of ['nope', 42, null, []]) {
+        assert.deepEqual(normalizeSettings({ configLinks: bad }).settings.configLinks, {});
+    }
+});

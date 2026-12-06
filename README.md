@@ -5,10 +5,11 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 ## Features
 
 - **Named Configurations** — Keep a full setup per image model (workflow, model, sampler, LoRA stack, prompt format, modes) and switch between them; edits are saved or reverted explicitly
+- **Card Links** — Point a character card at a config and its chats generate with that config, without ever switching the one you are editing
 - **Prompt Formats** — Each config asks the LLM for Danbooru tags or natural-language prompts
 - **Modes and Templates** — Each config has its own modes (Current Scene, Custom, No Context, Portraits, plus your own); a shared template library to start them from
 - **LoRA Stack** — An ordered stack of LoRAs per config, each switched on or off with its own strength; style LoRAs stay always on while scene LoRAs fire on prompt keywords, and their trigger words are added to the prompt for you. Add LoRAs from a searchable list of what the server has, and pick trigger words from the tag frequencies read out of the LoRA file itself
-- **Image Workbench** — an advanced edit screen on every generated image: the image and its attempts beside the prompt, the seed and the LoRA stack. Tweak, regenerate and compare, with the seed locked so a difference is your edit and not new noise; attempts are held in the screen until you accept one, and the stack you arrive at can be saved back over the config's
+- **Image Workbench** — an advanced edit screen on every generated image: the image and its attempts beside the prompt, the seed and the LoRA stack. Tweak, regenerate and compare, with the seed locked so a difference is your edit and not new noise; attempts are held in the screen until you accept one, and the stack you arrive at can be saved back over that of the config the image was made under
 - **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
 - **Wand Menu** — Generate, configure and manage character tags from the extensions bar
@@ -35,6 +36,7 @@ SillyTavern/
 │                   ├── prompt-pipeline.js
 │                   ├── lora-stack.js
 │                   ├── image-workbench.js
+│                   ├── config-links.js
 │                   └── style.css
 ```
 
@@ -112,10 +114,24 @@ The image and every attempt you make sit beside the prompt, the seed and the LoR
 - Trigger words are re-derived from the active rows on every attempt, so swapping a LoRA never leaves the
   previous one's triggers behind in the prompt
 - Attempts are held in the screen — nothing reaches the chat, or SillyTavern's image store, until **Accept**
-- **Save stack to config** writes the stack you ended up with over the active config's, for every future image
+- **Save stack to config** writes the stack you ended up with over that of the config the image was made
+  under — named on the button, since a re-render follows the image rather than the chat
 
 Images generated before this version carry no stack, so the workbench falls back to the active config's and
 says so.
+
+### Linking a config to a character card
+
+Under **Characters → Card Links**, link a card to a config and its chats generate with that config.
+
+- The link is resolved when the **Generate Image** dialog opens, which says which config it is using and why
+- Nothing is switched behind your back: the active config — the one the settings modal edits — stays where
+  you left it, so linking cannot quietly change what Save overwrites
+- A card with no link uses the active config, as do group chats
+- Links are per **card**, keyed by its avatar filename, not per character inside it. A scenario card with
+  several characters is one link; for per-character looks, use keyword-triggered rows in the LoRA stack
+- Deleting a config unlinks the cards that pointed at it, and says which ones
+- A link whose card has been deleted or re-imported is listed as **dangling**, with a button to drop it
 
 ## Development
 
@@ -130,6 +146,7 @@ better-img-gen/
 ├── prompt-pipeline.js           — Prompt replacement passes
 ├── lora-stack.js                — LoRA selection, trigger words, LoRA Loader state
 ├── image-workbench.js           — Per-image record, attempt session, config diffing
+├── config-links.js              — Character card → config links, pruning, row ordering
 ├── tests/                       — node --test tests/<file>.test.js
 ├── style.css                    — UI styles
 ├── st-betterimgen.cjs           — ST server plugin (ComfyUI proxy)
