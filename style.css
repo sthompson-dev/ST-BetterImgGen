@@ -188,6 +188,21 @@
     width: 100%;
     box-sizing: border-box;
     cursor: pointer;
+    /* The open list is drawn by the browser, not by the box above: without
+       this it comes up in the light system palette whatever the box says. */
+    color-scheme: dark;
+}
+
+/* Engines that ignore color-scheme on the list still honour these. */
+.better-img-gen-select option,
+.better-img-gen-select optgroup {
+    background: #2f2a26;
+    color: #d4c4a8;
+}
+
+.better-img-gen-select option:checked {
+    background: #3d3530;
+    color: #e08a4e;
 }
 
 .better-img-gen-select:focus {
@@ -412,6 +427,9 @@
     border-radius: 4px;
     padding: 0;
     color: #d4c4a8;
+    /* Scrollbars, dropdown lists and every other widget the browser draws
+       itself inside this dialog. */
+    color-scheme: dark;
 }
 
 .ui-dialog.better-img-gen-dialog .ui-dialog-titlebar {
