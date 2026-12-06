@@ -1,0 +1,178 @@
+// Run with: node --test tests/image-workbench.test.js
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createLoraRule } from '../settings-model.js';
+import {
+    RECORD_VERSION, buildImageRecord, readImageRecord, changedRuleIds, removedFromConfig,
+    stackDiffers, stackSummary, nextSeed, createSession, addAttempt, currentAttempt, selectAttempt,
+} from '../image-workbench.js';
+
+const rule = (over) => createLoraRule(over);
+
+const stack = () => [
+    rule({ id: 'a', model: 'style.safetensors', sm: 0.4, sc: 0.4, triggers: 'andilf' }),
+    rule({ id: 'b', model: 'scene.safetensors', mode: 'keyword', keywords: 'moonlit, night', sm: 0.45, sc: 0.45 }),
+    rule({ id: 'c', model: 'off.safetensors', on: false, sm: 0.3, sc: 0.3 }),
+];
+
+// ── Recording ───────────────────────────────────────────
+
+test('a record keeps the whole stack, the base prompt and the seed', () => {
+    const record = buildImageRecord({ basePrompt: '1girl, moonlit balcony', rules: stack(), seed: 42 });
+    assert.equal(record.v, RECORD_VERSION);
+    assert.equal(record.basePrompt, '1girl, moonlit balcony');
+    assert.equal(record.seed, 42);
+    assert.equal(record.stack.length, 3);
+    // Rows that did not fire are kept too, or they could never be switched on.
+    assert.deepEqual(record.stack.map(r => r.id), ['a', 'b', 'c']);
+});
+
+test('a record survives the round trip into the workbench', () => {
+    const record = buildImageRecord({ basePrompt: 'base text', rules: stack(), seed: 7 });
+    const state = readImageRecord({ bimgRecord: record, title: 'andilf, base text', seed: 7 });
+    assert.equal(state.recorded, true);
+    assert.equal(state.basePrompt, 'base text');
+    assert.equal(state.seed, 7);
+    assert.deepEqual(state.stack.map(r => r.id), ['a', 'b', 'c']);
+});
+
+test('an unusable seed is recorded as -1 rather than NaN', () => {
+    assert.equal(buildImageRecord({ basePrompt: '', rules: [], seed: undefined }).seed, -1);
+    assert.equal(buildImageRecord({ basePrompt: '', rules: [], seed: 'abc' }).seed, -1);
+});
+
+// ── Images with no record ───────────────────────────────
+
+test('an image with no record falls back to the config stack and says so', () => {
+    const fallback = { rules: stack(), prompt: 'unused', seed: 1 };
+    const state = readImageRecord({ title: 'andilf, 1girl', seed: 991 }, fallback);
+    assert.equal(state.recorded, false);
+    // The stored title is all the text there is, so it is what gets edited.
+    assert.equal(state.basePrompt, 'andilf, 1girl');
+    assert.equal(state.seed, 991);
+    assert.deepEqual(state.stack.map(r => r.id), ['a', 'b', 'c']);
+});
+
+test('a record from a newer version is treated as absent, not half-read', () => {
+    const record = buildImageRecord({ basePrompt: 'new', rules: stack(), seed: 3 });
+    record.v = RECORD_VERSION + 1;
+    const state = readImageRecord({ bimgRecord: record, title: 'old text', seed: 5 }, { rules: [] });
+    assert.equal(state.recorded, false);
+    assert.equal(state.basePrompt, 'old text');
+    assert.deepEqual(state.stack, []);
+});
+
+test('junk in place of a record does not throw', () => {
+    for (const bad of [null, 'string', 42, {}, { v: RECORD_VERSION }, { v: RECORD_VERSION, stack: 'no' }]) {
+        const state = readImageRecord({ bimgRecord: bad, title: 't' }, { rules: [] });
+        assert.equal(state.recorded, false);
+    }
+});
+
+// ── Comparing against the saved config ──────────────────
+
+test('an untouched stack reports no changes', () => {
+    const saved = stack();
+    const draft = stack();
+    assert.equal(changedRuleIds(draft, saved).size, 0);
+    assert.equal(stackDiffers(draft, saved), false);
+});
+
+test('a strength or switch change is attributed to its own row', () => {
+    const saved = stack();
+    const draft = stack();
+    draft[1].sm = 0.9;
+    assert.deepEqual([...changedRuleIds(draft, saved)], ['b']);
+    draft[2].on = true;
+    assert.deepEqual([...changedRuleIds(draft, saved)].sort(), ['b', 'c']);
+});
+
+test('a row added in the workbench counts as changed', () => {
+    const saved = stack();
+    const draft = [...stack(), rule({ id: 'd', model: 'extra.safetensors' })];
+    assert.deepEqual([...changedRuleIds(draft, saved)], ['d']);
+    assert.equal(stackDiffers(draft, saved), true);
+});
+
+test('a row removed in the workbench is reported separately', () => {
+    const saved = stack();
+    const draft = stack().filter(r => r.id !== 'b');
+    assert.equal(changedRuleIds(draft, saved).size, 0);
+    assert.deepEqual(removedFromConfig(draft, saved).map(r => r.id), ['b']);
+    assert.equal(stackDiffers(draft, saved), true);
+});
+
+test('reordering is a difference: the stack is chained in array order', () => {
+    const saved = stack();
+    const draft = [saved[1], saved[0], saved[2]].map(r => ({ ...r }));
+    assert.equal(changedRuleIds(draft, saved).size, 0);
+    assert.equal(stackDiffers(draft, saved), true);
+});
+
+test('the id alone does not make two rows equal', () => {
+    const saved = stack();
+    const draft = stack();
+    draft[0].model = 'something-else.safetensors';
+    assert.deepEqual([...changedRuleIds(draft, saved)], ['a']);
+});
+
+// ── Summary ─────────────────────────────────────────────
+
+test('the summary counts the rows that apply to this prompt', () => {
+    const s = stack();
+    assert.deepEqual(stackSummary(s, 'a quiet room'), { total: 3, active: 1 });
+    // The keyword row joins in once its keyword is in the prompt.
+    assert.deepEqual(stackSummary(s, 'a moonlit balcony'), { total: 3, active: 2 });
+});
+
+// ── Seed ────────────────────────────────────────────────
+
+test('a locked seed is held and an unlocked one is rolled', () => {
+    assert.equal(nextSeed(1234, true), 1234);
+    const rolled = nextSeed(1234, false);
+    assert.ok(Number.isInteger(rolled) && rolled >= 0 && rolled <= 2147483647);
+});
+
+test('a locked but unusable seed still produces a real one', () => {
+    for (const bad of [-1, NaN, undefined, 'x']) {
+        const n = nextSeed(bad, true);
+        assert.ok(Number.isInteger(n) && n >= 0, `bad seed ${bad} gave ${n}`);
+    }
+});
+
+// ── Session ─────────────────────────────────────────────
+
+test('attempts are numbered from one and the newest is on screen', () => {
+    const session = createSession({ basePrompt: 'p', seed: 1, stack: stack(), locked: true });
+    assert.equal(currentAttempt(session), null);
+    addAttempt(session, { url: 'a', basePrompt: 'p', seed: 1, stack: stack() });
+    addAttempt(session, { url: 'b', basePrompt: 'p2', seed: 2, stack: stack() });
+    assert.equal(session.attempts.length, 2);
+    assert.equal(currentAttempt(session).n, 2);
+    assert.equal(currentAttempt(session).url, 'b');
+});
+
+test('selecting an earlier attempt puts its settings back in the controls', () => {
+    const session = createSession({ basePrompt: 'p', seed: 1, stack: stack(), locked: true });
+    const first = stack();
+    first[0].sm = 0.1;
+    addAttempt(session, { url: 'a', basePrompt: 'first text', seed: 11, stack: first });
+    addAttempt(session, { url: 'b', basePrompt: 'second text', seed: 22, stack: stack() });
+
+    selectAttempt(session, 0);
+    assert.equal(session.current, 0);
+    assert.equal(session.draft.basePrompt, 'first text');
+    assert.equal(session.draft.seed, 11);
+    assert.equal(session.draft.stack[0].sm, 0.1);
+
+    // The restored stack is a copy: editing it must not rewrite the attempt.
+    session.draft.stack[0].sm = 0.9;
+    assert.equal(session.attempts[0].stack[0].sm, 0.1);
+});
+
+test('selecting an attempt that is not there changes nothing', () => {
+    const session = createSession({ basePrompt: 'p', seed: 1, stack: [], locked: true });
+    addAttempt(session, { url: 'a', basePrompt: 'p', seed: 1, stack: [] });
+    assert.equal(selectAttempt(session, 5), null);
+    assert.equal(session.current, 0);
+});

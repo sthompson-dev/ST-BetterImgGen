@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    selectActiveLoras, applyLoraTriggers, matchLoraKeywords, containsPhrase,
+    selectActiveLoras, applyLoraTriggers, pendingLoraTriggers, matchLoraKeywords, containsPhrase,
     injectLoraChain, findModelOutputNode, findClipOutputNode,
     loraStrength, loraClipStrength, loraDisplayName, describeLoraStack,
     findPixaromaNode, parsePixaromaState, buildPixaromaState, writePixaromaState,
@@ -103,6 +103,26 @@ test('triggers of the applying rows are prepended, in stack order', () => {
         applyLoraTriggers('1girl, kitchen', active),
         'andilf, cherrymousestreet, 1girl, kitchen',
     );
+});
+
+test('pendingLoraTriggers reports exactly what applyLoraTriggers would add', () => {
+    const active = [
+        row({ model: 'a.safetensors', triggers: 'andilf, jedwtclilu' }),
+        row({ model: 'b.safetensors', triggers: 'ANDILF, trexstyle' }),
+    ];
+    // The workbench shows this list while the user is still editing, so it
+    // must agree with what the prompt actually ends up carrying.
+    const pending = pendingLoraTriggers('andilf, 1girl', active);
+    assert.deepEqual(pending, ['jedwtclilu', 'trexstyle']);
+    assert.equal(
+        applyLoraTriggers('andilf, 1girl', active),
+        `${pending.join(', ')}, andilf, 1girl`,
+    );
+});
+
+test('pendingLoraTriggers is empty when the rows add nothing', () => {
+    assert.deepEqual(pendingLoraTriggers('1girl', []), []);
+    assert.deepEqual(pendingLoraTriggers('andilf, 1girl', [row({ model: 'a.safetensors', triggers: 'andilf' })]), []);
 });
 
 test('a trigger already in the prompt is not added again', () => {

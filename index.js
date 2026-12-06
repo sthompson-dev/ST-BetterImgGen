@@ -18,8 +18,12 @@ import {
 import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt } from './prompt-pipeline.js';
 import {
     selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack,
-    loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
+    pendingLoraTriggers, loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
 } from './lora-stack.js';
+import {
+    buildImageRecord, readImageRecord, changedRuleIds, removedFromConfig, stackDiffers,
+    stackSummary, nextSeed, createSession, addAttempt, currentAttempt, selectAttempt,
+} from './image-workbench.js';
 
 // ── Verify imports ───────────────────────────────────────
 console.log('[BetterImgGen] generateQuietPrompt imported:', typeof generateQuietPrompt);
@@ -360,6 +364,17 @@ function registerEventListeners() {
     } else {
         console.warn('[BetterImgGen] IMAGE_SWIPED unavailable — swiping an image will not regenerate it.');
     }
+
+    // The Edit button on our images. Delegated, because the host rebuilds
+    // message DOM whenever the chat re-renders.
+    $(document).on('click', `.${EDIT_BUTTON_CLASS}`, function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        const mes = this.closest('.mes');
+        const id = Number(mes?.getAttribute('mesid'));
+        if (Number.isInteger(id)) openImageWorkbench(id);
+    });
+    watchChatForImages();
 }
 
 function refreshCharacterTags() {
@@ -1382,6 +1397,15 @@ function buildMediaAttachment(result) {
         width: result.width,
         height: result.height,
         seed: result.seed,
+        // What the workbench needs to reopen this image with the settings that
+        // made it: the prompt *before* trigger words, and the stack as it was.
+        // `title` above is the post-trigger prompt, which is what the host and
+        // the user see, but editing it would strand the old triggers.
+        bimgRecord: buildImageRecord({
+            basePrompt: result.basePrompt,
+            rules: result.rules,
+            seed: result.seed,
+        }),
     };
 }
 
@@ -1440,13 +1464,18 @@ async function postImageToChat(result) {
  *
  * @param {string} sdPrompt - the final positive prompt, before LoRA replacement
  * @param {object} s - current settings
- * @returns {Promise<{url: string, prompt: string, seed: number, negative: string, width: number, height: number}>}
+ * @param {object} [options] - overrides for the image workbench:
+ *   `loraRules` a stack to use instead of the active config's, `seed` a seed to
+ *   hold instead of rolling one, and `store: false` to keep the result out of
+ *   SillyTavern's image store (an attempt the user may well throw away).
+ * @returns {Promise<{url: string, blob: Blob, stored: boolean, prompt: string, basePrompt: string, rules: object[], seed: number, negative: string, width: number, height: number}>}
  */
-async function renderPromptToImage(sdPrompt, s) {
+async function renderPromptToImage(sdPrompt, s, options = {}) {
     // Decide the LoRA stack for this prompt, then add its trigger words. Both
     // read the prompt as the LLM wrote it: matching must not see the triggers
     // we are about to prepend, or one row's trigger could fire another row.
-    const activeLoras = selectActiveLoras(getLoraRules(), sdPrompt);
+    const rules = Array.isArray(options.loraRules) ? options.loraRules : getLoraRules();
+    const activeLoras = selectActiveLoras(rules, sdPrompt);
     const loraPrompt = applyLoraTriggers(sdPrompt, activeLoras);
     if (activeLoras.length) console.log('[BetterImgGen] LoRA stack:', describeLoraStack(activeLoras));
 
@@ -1462,7 +1491,12 @@ async function renderPromptToImage(sdPrompt, s) {
     // Roll the random seed here, once, and pass it down. substitutePlaceholders
     // rolls its own when it is handed -1, which used to mean the seed recorded
     // against the image was never the seed ComfyUI actually rendered with.
-    const actualSeed = s.seed === -1 ? Math.floor(Math.random() * 2147483647) : s.seed;
+    // A seed from the workbench wins: holding it is what makes two attempts
+    // comparable.
+    const heldSeed = Number(options.seed);
+    const actualSeed = Number.isFinite(heldSeed) && heldSeed >= 0
+        ? Math.floor(heldSeed)
+        : (s.seed === -1 ? Math.floor(Math.random() * 2147483647) : s.seed);
 
     // Substitute placeholders (before validation to allow %placeholders% in template)
     const workflow = substitutePlaceholders(
@@ -1479,7 +1513,7 @@ async function renderPromptToImage(sdPrompt, s) {
     }
 
     const finalWorkflow = validated.data;
-    const applied = applyLoraStack(finalWorkflow, getLoraRules(), activeLoras);
+    const applied = applyLoraStack(finalWorkflow, rules, activeLoras);
     console.log(`[BetterImgGen] LoRA stack applied via ${applied.mode}`
         + (applied.nodeId ? ` (node ${applied.nodeId})` : '') + `: ${applied.applied} on`);
 
@@ -1487,11 +1521,20 @@ async function renderPromptToImage(sdPrompt, s) {
     const promptId = await submitToComfyUI(finalWorkflow, s.comfyuiUrl);
     const imageInfo = await pollForResult(promptId, s.comfyuiUrl);
     const imageBlob = await fetchGeneratedImage(imageInfo, s.comfyuiUrl);
-    const url = await saveImageToStorage(imageBlob);
+
+    // An unstored attempt lives as an object URL for as long as the workbench
+    // is open. Only the attempt the user accepts is written to SillyTavern, so
+    // a six-attempt session does not leave five orphan files behind.
+    const stored = options.store !== false;
+    const url = stored ? await saveImageToStorage(imageBlob) : URL.createObjectURL(imageBlob);
 
     return {
         url,
+        blob: imageBlob,
+        stored,
         prompt: loraPrompt,
+        basePrompt: sdPrompt,
+        rules,
         seed: actualSeed,
         negative: s.negativePrompt || '',
         width: s.width,
@@ -1568,6 +1611,716 @@ async function onImageSwiped({ message, element, direction }) {
     } finally {
         isGenerationRunning = false;
     }
+}
+
+// ── Image workbench ───────────────────────────────────────
+//
+// The advanced edit screen for one generated image: the image and its
+// attempts on the left, the prompt, seed and LoRA stack on the right.
+//
+// Three rules shape it:
+//   - It edits the prompt, the stack and the seed, nothing else. Model,
+//     sampler, size, style prefix and negative prompt stay the active
+//     config's, so an image reopened later renders through today's config.
+//   - Attempts are held here. Nothing reaches the chat until Accept, and
+//     nothing is written to SillyTavern's image store until then either, so a
+//     session of ten attempts leaves no orphan files behind.
+//   - The seed is locked by default. Without that, a strength you nudged and
+//     a seed that rerolled are indistinguishable in the result.
+
+const WORKBENCH_ID = 'better-img-gen-workbench';
+const EDIT_BUTTON_CLASS = 'better-img-gen-edit-image';
+
+/** The open workbench, or null. Only one at a time. */
+let workbench = null;
+
+/**
+ * Open the workbench on an image already in the chat.
+ *
+ * @param {number} messageId index into `context.chat`
+ */
+function openImageWorkbench(messageId) {
+    if (workbench) {
+        workbench.$el.dialog('moveToTop');
+        return;
+    }
+    const context = getContext();
+    const message = context?.chat?.[messageId];
+    const media = message?.extra?.media;
+    if (!Array.isArray(media) || media.length === 0) {
+        toastr.error('That message has no image to edit.');
+        return;
+    }
+    const index = typeof message.extra.media_index === 'number' ? message.extra.media_index : 0;
+    const attachment = media[index] || media[0];
+
+    const s = getSettings();
+    const state = readImageRecord(attachment, { rules: getLoraRules(), seed: s.seed });
+
+    const session = createSession({
+        basePrompt: state.basePrompt,
+        seed: state.seed,
+        // A seed we do not know cannot be held, so the lock starts off and the
+        // first attempt rolls one the user can then keep.
+        locked: state.seed >= 0,
+        stack: state.stack,
+    });
+
+    // The image they clicked is attempt #1, so the screen opens on something
+    // rather than an empty frame. It is already in the chat, so Accept has
+    // nothing to add while it is the one on screen.
+    addAttempt(session, {
+        url: attachment.url,
+        existing: true,
+        basePrompt: state.basePrompt,
+        prompt: attachment.title || state.basePrompt,
+        seed: state.seed,
+        stack: state.stack.map(r => ({ ...r })),
+        width: attachment.width,
+        height: attachment.height,
+        negative: attachment.negative || '',
+    });
+
+    workbench = { messageId, session, recorded: state.recorded, busy: false, $el: null };
+
+    document.body.insertAdjacentHTML('beforeend', workbenchHtml());
+    workbench.$el = $(`#${WORKBENCH_ID}`).dialog({
+        title: 'Edit Image',
+        width: Math.min(1120, Math.max(820, window.innerWidth - 80)),
+        height: Math.min(760, Math.max(560, window.innerHeight - 80)),
+        modal: true,
+        draggable: true,
+        resizable: true,
+        close: function () {
+            releaseWorkbenchUrls();
+            $(this).dialog('destroy').remove();
+            workbench = null;
+        },
+    });
+
+    wireWorkbench($(`#${WORKBENCH_ID}`));
+    renderWorkbench();
+}
+
+/**
+ * Drop the object URLs the attempts were displayed through. An accepted
+ * attempt was re-saved to SillyTavern under a real URL before this runs, so
+ * every blob here is finished with either way.
+ */
+function releaseWorkbenchUrls() {
+    for (const attempt of workbench?.session.attempts || []) {
+        if (attempt.url?.startsWith('blob:')) URL.revokeObjectURL(attempt.url);
+    }
+}
+
+function workbenchHtml() {
+    return `
+        <div id="${WORKBENCH_ID}" class="better-img-gen-wb">
+            <div class="better-img-gen-wb-body">
+                <div class="better-img-gen-wb-image">
+                    <div class="better-img-gen-wb-main">
+                        <div class="better-img-gen-wb-viewer" id="bimg-wb-viewer"></div>
+                        <div class="better-img-gen-wb-caption" id="bimg-wb-caption"></div>
+                    </div>
+                    <div class="better-img-gen-wb-strip-wrap">
+                        <div class="better-img-gen-wb-strip-label" id="bimg-wb-strip-label"></div>
+                        <div class="better-img-gen-wb-strip" id="bimg-wb-strip"></div>
+                    </div>
+                </div>
+                <div class="better-img-gen-wb-controls">
+                    <div class="better-img-gen-wb-scroll">
+                        <div class="better-img-gen-wb-notice" id="bimg-wb-notice" hidden></div>
+
+                        <div class="better-img-gen-wb-block">
+                            <div class="better-img-gen-wb-block-head"><h3>Prompt</h3></div>
+                            <textarea class="better-img-gen-textarea" id="bimg-wb-prompt" rows="6"></textarea>
+                            <div class="better-img-gen-wb-derived" id="bimg-wb-derived"></div>
+                        </div>
+
+                        <div class="better-img-gen-wb-block">
+                            <div class="better-img-gen-wb-block-head"><h3>Seed</h3></div>
+                            <div class="better-img-gen-wb-seedrow">
+                                <input type="number" class="better-img-gen-input" id="bimg-wb-seed">
+                                <button class="better-img-gen-btn better-img-gen-btn-small" id="bimg-wb-seed-lock"></button>
+                                <button class="better-img-gen-btn better-img-gen-btn-small" id="bimg-wb-seed-roll"
+                                        title="Roll a new seed now">🎲</button>
+                            </div>
+                            <div class="better-img-gen-field-hint" id="bimg-wb-seed-hint"></div>
+                        </div>
+
+                        <div class="better-img-gen-wb-block">
+                            <div class="better-img-gen-wb-block-head">
+                                <h3>LoRA stack</h3>
+                                <span class="better-img-gen-wb-spacer"></span>
+                                <button class="better-img-gen-btn better-img-gen-btn-small" id="bimg-wb-add">+ Add</button>
+                                <button class="better-img-gen-btn better-img-gen-btn-small" id="bimg-wb-collapse">Collapse</button>
+                            </div>
+                            <div class="better-img-gen-wb-summary" id="bimg-wb-summary"></div>
+                            <input type="text" class="better-img-gen-input" id="bimg-wb-filter"
+                                   placeholder="Filter this stack…">
+                            <div id="bimg-wb-stack"></div>
+                            <p class="better-img-gen-field-hint" id="bimg-wb-no-match" hidden>
+                                Nothing in this stack matches that filter.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="better-img-gen-wb-footer">
+                <span class="better-img-gen-wb-dirty" id="bimg-wb-dirty"></span>
+                <button class="better-img-gen-btn better-img-gen-btn-small" id="bimg-wb-save-stack">Save stack to config…</button>
+                <span class="better-img-gen-wb-spacer"></span>
+                <button class="better-img-gen-btn" id="bimg-wb-cancel">Cancel</button>
+                <button class="better-img-gen-btn better-img-gen-btn-primary" id="bimg-wb-regen">↻ Regenerate</button>
+                <button class="better-img-gen-btn better-img-gen-btn-accept" id="bimg-wb-accept">✓ Accept → add to chat</button>
+            </div>
+        </div>
+    `;
+}
+
+/** One compact row of the workbench's stack. */
+function workbenchRow(rule, i, len, prompt, changed) {
+    const kw = rule.mode === 'keyword';
+    const firing = selectActiveLoras([rule], prompt).length > 0;
+    const badge = !kw
+        ? '<span class="better-img-gen-wb-badge">always</span>'
+        : firing
+            ? '<span class="better-img-gen-wb-badge firing">firing</span>'
+            : '<span class="better-img-gen-wb-badge triggered">triggered</span>';
+    const triggers = splitLoraList(rule.triggers);
+    const chips = triggers.length
+        ? triggers.map(t => `<span class="better-img-gen-wb-tag">${escapeHtml(t)}</span>`).join('')
+        : '<span class="better-img-gen-wb-tag none">none set</span>';
+
+    return `
+        <div class="better-img-gen-wb-row${rule.on ? '' : ' off'}${changed ? ' changed' : ''}" data-id="${rule.id}">
+            <div class="better-img-gen-wb-row-head">
+                <label class="better-img-gen-wb-stop">
+                    <input type="checkbox" data-wb-field="on"${rule.on ? ' checked' : ''}>
+                </label>
+                <span class="better-img-gen-wb-row-name" title="${escapeHtml(rule.model)}">
+                    ${escapeHtml(loraDisplayName(rule.model))}
+                </span>
+                ${badge}
+                <span class="better-img-gen-wb-stop">
+                    <input type="range" data-wb-field="sm" min="${LORA_STRENGTH_MIN}" max="${LORA_STRENGTH_MAX}"
+                           step="0.05" value="${loraStrength(rule.sm)}">
+                </span>
+                <span class="better-img-gen-wb-readout">${loraStrengthLabel(rule)}</span>
+                <span class="better-img-gen-wb-caret">▶</span>
+            </div>
+            <div class="better-img-gen-wb-row-body">
+                <div class="better-img-gen-field">
+                    <label>When to apply</label>
+                    <div class="better-img-gen-seg">
+                        <button class="better-img-gen-seg-btn${kw ? '' : ' on'}" data-wb-act="mode" data-mode="always">Always</button>
+                        <button class="better-img-gen-seg-btn${kw ? ' on' : ''}" data-wb-act="mode" data-mode="keyword">Triggered</button>
+                    </div>
+                </div>
+                <div class="better-img-gen-field"${kw ? '' : ' hidden'}>
+                    <label>Trigger keywords</label>
+                    <input type="text" class="better-img-gen-input" data-wb-field="keywords"
+                           value="${escapeHtml(rule.keywords)}" placeholder="moonlit, night">
+                </div>
+                <label class="better-img-gen-wb-check">
+                    <input type="checkbox" data-wb-field="linked"${rule.linked ? ' checked' : ''}>
+                    One strength for model and CLIP
+                </label>
+                <div class="better-img-gen-field"${rule.linked ? ' hidden' : ''}>
+                    <label>CLIP strength</label>
+                    <input type="number" class="better-img-gen-input" data-wb-field="sc"
+                           min="${LORA_STRENGTH_MIN}" max="${LORA_STRENGTH_MAX}" step="0.05" value="${loraClipStrength(rule)}">
+                </div>
+                <div class="better-img-gen-field">
+                    <label>Trigger words added to the prompt</label>
+                    <div class="better-img-gen-wb-tags">
+                        ${chips}
+                        <button class="better-img-gen-btn better-img-gen-btn-small" data-wb-act="pick">Pick from file…</button>
+                    </div>
+                </div>
+                <div class="better-img-gen-wb-rowacts">
+                    <button class="better-img-gen-btn better-img-gen-btn-small" data-wb-act="up"${i === 0 ? ' disabled' : ''}>↑ earlier</button>
+                    <button class="better-img-gen-btn better-img-gen-btn-small" data-wb-act="down"${i === len - 1 ? ' disabled' : ''}>↓ later</button>
+                    <span class="better-img-gen-wb-spacer"></span>
+                    <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-danger" data-wb-act="remove">✕ Remove</button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function renderWorkbench() {
+    if (!workbench) return;
+    const { session } = workbench;
+    const draft = session.draft;
+    const attempt = currentAttempt(session);
+    const saved = savedActiveConfig()?.loraRules || [];
+    const changed = changedRuleIds(draft.stack, saved);
+
+    // Image and caption
+    const viewer = document.getElementById('bimg-wb-viewer');
+    viewer.classList.toggle('busy', workbench.busy);
+    viewer.innerHTML = attempt
+        ? `<img class="better-img-gen-wb-img" src="${escapeHtml(attempt.url)}" alt="">`
+        : '';
+
+    const applied = selectActiveLoras(attempt?.stack || [], attempt?.basePrompt || '').length;
+    document.getElementById('bimg-wb-caption').innerHTML = attempt
+        ? `<span class="better-img-gen-wb-pill">attempt ${attempt.n}</span>`
+          + `<span>seed <b>${attempt.seed >= 0 ? attempt.seed : 'unknown'}</b></span>`
+          + (attempt.width && attempt.height ? `<span>${attempt.width} × ${attempt.height}</span>` : '')
+          + `<span><b>${applied}</b> LoRA${applied === 1 ? '' : 's'} applied</span>`
+          + (attempt.existing ? '<span class="better-img-gen-wb-pill">already in the chat</span>' : '')
+        : '';
+
+    // Filmstrip
+    const held = session.attempts.filter(a => !a.existing).length;
+    document.getElementById('bimg-wb-strip-label').textContent = held
+        ? `Attempts · ${held} held here, none in the chat yet`
+        : 'Attempts';
+    document.getElementById('bimg-wb-strip').innerHTML = session.attempts.map((a, i) => `
+        <div class="better-img-gen-wb-thumb${i === session.current ? ' on' : ''}" data-i="${i}"
+             title="seed ${a.seed}">
+            <img src="${escapeHtml(a.url)}" alt="">
+            <span class="better-img-gen-wb-thumb-n">#${a.n}</span>
+        </div>`).join('');
+
+    // Seed
+    document.getElementById('bimg-wb-seed').value = draft.seed;
+    const lock = document.getElementById('bimg-wb-seed-lock');
+    lock.textContent = draft.locked ? '🔒 Locked' : '🔓 Reroll each time';
+    lock.classList.toggle('better-img-gen-btn-primary', draft.locked);
+    document.getElementById('bimg-wb-seed-hint').textContent = draft.locked
+        ? 'Held between attempts, so a difference you see is your edit and not new noise.'
+        : 'A new seed is rolled on every Regenerate — composition changes as well as style.';
+
+    // Stack. Rebuilt only here: every handler that can fire while the user is
+    // typing or dragging goes through refreshWorkbenchState instead, which
+    // patches the rows in place rather than replacing the element under them.
+    const open = new Set([...document.querySelectorAll('.better-img-gen-wb-row.open')].map(el => el.dataset.id));
+    document.getElementById('bimg-wb-stack').innerHTML = draft.stack.length
+        ? draft.stack.map((rule, i) =>
+            workbenchRow(rule, i, draft.stack.length, draft.basePrompt, changed.has(rule.id))).join('')
+        : '<p class="better-img-gen-field-hint">This stack is empty. Press + Add to put a LoRA in it.</p>';
+    open.forEach(id => {
+        document.querySelector(`.better-img-gen-wb-row[data-id="${id}"]`)?.classList.add('open');
+    });
+    applyWorkbenchFilter();
+
+    // Notice for an image we have no record for
+    const notice = document.getElementById('bimg-wb-notice');
+    notice.hidden = workbench.recorded;
+    if (!workbench.recorded) {
+        notice.textContent = 'This image was generated before LoRA stacks were recorded, so there is nothing '
+            + 'to restore. The active config’s current stack is shown instead, and the prompt above still '
+            + 'has its original trigger words in it — regenerating may not reproduce the image.';
+    }
+
+    document.getElementById('bimg-wb-regen').disabled = workbench.busy;
+    const acceptable = attempt && !attempt.existing && !workbench.busy;
+    const acceptBtn = document.getElementById('bimg-wb-accept');
+    acceptBtn.disabled = !acceptable;
+    acceptBtn.title = attempt?.existing
+        ? 'This is the image already in the chat. Regenerate to make something to accept.'
+        : 'Add this attempt to the chat message and close';
+
+    refreshWorkbenchState();
+}
+
+/**
+ * Everything that changes as the user types or drags, patched in place.
+ *
+ * Rebuilding the stack's HTML here would pull the focused input or the
+ * half-dragged slider out from under them, so each row's live parts — its
+ * badge, strength readout and off/changed classes — are updated on the
+ * elements that are already there.
+ */
+function refreshWorkbenchState() {
+    if (!workbench) return;
+    const draft = workbench.session.draft;
+    const saved = savedActiveConfig()?.loraRules || [];
+    const changed = changedRuleIds(draft.stack, saved);
+
+    // What the stack contributes to the prompt, as it currently reads.
+    const active = selectActiveLoras(draft.stack, draft.basePrompt);
+    const added = pendingLoraTriggers(draft.basePrompt, active);
+    const finalPrompt = applyLoraTriggers(draft.basePrompt, active);
+    document.getElementById('bimg-wb-derived').innerHTML =
+        `<b>Sent to ComfyUI:</b> ${escapeHtml(finalPrompt.replace(/\s+/g, ' ').trim().slice(0, 220))}`
+        + `<div class="better-img-gen-field-hint">${added.length
+            ? `${added.length} trigger word${added.length === 1 ? '' : 's'} prepended by the active rows.`
+            : 'No trigger words to add from the active rows.'
+        } Style prefix and negative prompt come from the config.</div>`;
+
+    const summary = stackSummary(draft.stack, draft.basePrompt);
+    document.getElementById('bimg-wb-summary').innerHTML =
+        `<b>${summary.active}</b> of ${summary.total} applying to this prompt`
+        + (changed.size ? ` · <b>${changed.size}</b> differ from the saved config` : '');
+
+    for (const rule of draft.stack) {
+        const row = document.querySelector(`.better-img-gen-wb-row[data-id="${rule.id}"]`);
+        if (!row) continue;
+        row.classList.toggle('off', !rule.on);
+        row.classList.toggle('changed', changed.has(rule.id));
+        row.querySelector('.better-img-gen-wb-readout').textContent = loraStrengthLabel(rule);
+
+        const badge = row.querySelector('.better-img-gen-wb-badge');
+        const kw = rule.mode === 'keyword';
+        const firing = selectActiveLoras([rule], draft.basePrompt).length > 0;
+        badge.textContent = !kw ? 'always' : (firing ? 'firing' : 'triggered');
+        badge.classList.toggle('triggered', kw && !firing);
+        badge.classList.toggle('firing', kw && firing);
+    }
+
+    const dirty = document.getElementById('bimg-wb-dirty');
+    const differs = stackDiffers(draft.stack, saved);
+    dirty.classList.toggle('clean', !differs);
+    dirty.textContent = differs
+        ? `● stack differs from "${savedActiveConfig()?.name || 'the config'}"`
+        : 'Stack matches the saved config';
+}
+
+/** Hide the rows whose LoRA does not match what is typed in the filter box. */
+function applyWorkbenchFilter() {
+    const filter = String(document.getElementById('bimg-wb-filter')?.value || '').trim().toLowerCase();
+    const stack = workbench?.session.draft.stack || [];
+    let shown = 0;
+    for (const rule of stack) {
+        const row = document.querySelector(`.better-img-gen-wb-row[data-id="${rule.id}"]`);
+        if (!row) continue;
+        const hit = !filter || loraDisplayName(rule.model).toLowerCase().includes(filter);
+        row.hidden = !hit;
+        if (hit) shown++;
+    }
+    const empty = document.getElementById('bimg-wb-no-match');
+    if (empty) empty.hidden = shown > 0 || stack.length === 0;
+}
+
+function wireWorkbench($el) {
+    const draft = () => workbench.session.draft;
+    const ruleOf = (el) => draft().stack.find(r => r.id === el.closest('.better-img-gen-wb-row').dataset.id);
+
+    $el.on('click', '.better-img-gen-wb-row', function (event) {
+        const target = event.target;
+        const act = target.dataset?.wbAct;
+        const rule = ruleOf(target);
+        const i = draft().stack.indexOf(rule);
+
+        if (act === 'up' || act === 'down') {
+            const j = i + (act === 'up' ? -1 : 1);
+            if (j < 0 || j >= draft().stack.length) return;
+            const stack = draft().stack;
+            [stack[i], stack[j]] = [stack[j], stack[i]];
+        } else if (act === 'remove') {
+            draft().stack.splice(i, 1);
+        } else if (act === 'mode') {
+            rule.mode = target.dataset.mode;
+        } else if (act === 'pick') {
+            askLoraTriggers(rule.model, splitLoraList(rule.triggers)).then(chosen => {
+                if (chosen === null) return;
+                rule.triggers = chosen.join(', ');
+                renderWorkbench();
+            });
+            return;
+        } else if (target.closest('.better-img-gen-wb-row-head')
+            && !target.closest('.better-img-gen-wb-stop')) {
+            // Only the header folds the row. A click on a control inside the
+            // body — the keywords box especially — must not close it.
+            this.classList.toggle('open');
+            return;
+        } else {
+            return;
+        }
+        renderWorkbench();
+    });
+
+    // In-place updates only: a full render would replace the slider mid-drag
+    // and take the focus out of the keywords box after the first character.
+    $el.on('input change', '.better-img-gen-wb-row [data-wb-field]', function () {
+        const rule = ruleOf(this);
+        const field = this.dataset.wbField;
+        const row = this.closest('.better-img-gen-wb-row');
+
+        if (field === 'on' || field === 'linked') {
+            rule[field] = this.checked;
+        } else if (field === 'keywords') {
+            rule.keywords = this.value;
+        } else {
+            rule[field] = Math.min(LORA_STRENGTH_MAX, Math.max(LORA_STRENGTH_MIN, loraStrength(this.value)));
+        }
+
+        if (rule.linked) {
+            rule.sc = loraStrength(rule.sm);
+            const clip = row.querySelector('[data-wb-field="sc"]');
+            if (clip && document.activeElement !== clip) clip.value = rule.sc;
+        }
+        if (field === 'linked') {
+            // The CLIP field is the only part of a row that appears and
+            // disappears, so it is worth patching rather than re-rendering.
+            row.querySelector('[data-wb-field="sc"]')?.closest('.better-img-gen-field')
+                ?.toggleAttribute('hidden', rule.linked);
+        }
+        refreshWorkbenchState();
+    });
+
+    $el.on('input', '#bimg-wb-prompt', function () {
+        draft().basePrompt = this.value;
+        refreshWorkbenchState();
+    });
+    $el.on('input', '#bimg-wb-filter', applyWorkbenchFilter);
+    $el.on('input', '#bimg-wb-seed', function () {
+        const n = parseInt(this.value, 10);
+        draft().seed = Number.isFinite(n) ? n : -1;
+    });
+    $el.on('click', '#bimg-wb-seed-lock', () => { draft().locked = !draft().locked; renderWorkbench(); });
+    $el.on('click', '#bimg-wb-seed-roll', () => {
+        draft().seed = Math.floor(Math.random() * 2147483647);
+        renderWorkbench();
+    });
+    $el.on('click', '#bimg-wb-collapse', () => {
+        $el.find('.better-img-gen-wb-row.open').removeClass('open');
+    });
+
+    $el.on('click', '#bimg-wb-add', async () => {
+        const have = new Set(draft().stack.map(r => r.model).filter(Boolean));
+        const files = await askLoraFiles(have, 'Add LoRAs to this image');
+        for (const model of files) draft().stack.push(createLoraRule({ model }));
+        if (files.length) renderWorkbench();
+    });
+
+    $el.on('click', '.better-img-gen-wb-thumb', function () {
+        if (workbench.busy) return;
+        selectAttempt(workbench.session, Number(this.dataset.i));
+        document.getElementById('bimg-wb-prompt').value = draft().basePrompt;
+        renderWorkbench();
+    });
+
+    $el.on('click', '#bimg-wb-regen', workbenchRegenerate);
+    $el.on('click', '#bimg-wb-accept', workbenchAccept);
+    $el.on('click', '#bimg-wb-save-stack', workbenchSaveStack);
+    $el.on('click', '#bimg-wb-cancel', () => workbench.$el.dialog('close'));
+
+    // Ctrl+Enter from anywhere in the screen is the fast path round the loop.
+    $el.on('keydown', (event) => {
+        if (event.ctrlKey && event.key === 'Enter') {
+            event.preventDefault();
+            workbenchRegenerate();
+        }
+    });
+
+    document.getElementById('bimg-wb-prompt').value = workbench.session.draft.basePrompt;
+}
+
+async function workbenchRegenerate() {
+    if (!workbench || workbench.busy) return;
+    if (isGenerationRunning) {
+        toastr.warning('A generation is already in progress.');
+        return;
+    }
+    const s = getSettings();
+    if (!s.comfyuiUrl) {
+        toastr.error('Please configure the ComfyUI URL in settings first.');
+        return;
+    }
+
+    const draft = workbench.session.draft;
+    workbench.busy = true;
+    isGenerationRunning = true;
+    renderWorkbench();
+
+    try {
+        const seed = nextSeed(draft.seed, draft.locked);
+        const result = await renderPromptToImage(draft.basePrompt, s, {
+            loraRules: draft.stack,
+            seed,
+            store: false,
+        });
+        draft.seed = result.seed;
+        addAttempt(workbench.session, {
+            url: result.url,
+            blob: result.blob,
+            basePrompt: result.basePrompt,
+            prompt: result.prompt,
+            seed: result.seed,
+            stack: draft.stack.map(r => ({ ...r })),
+            width: result.width,
+            height: result.height,
+            negative: result.negative,
+        });
+    } catch (err) {
+        toastr.error('Generation failed: ' + err.message);
+        console.error('[BetterImgGen]', err);
+    } finally {
+        workbench.busy = false;
+        isGenerationRunning = false;
+        renderWorkbench();
+    }
+}
+
+/**
+ * Put the attempt on screen into the chat message the workbench was opened
+ * from, as the newest image of its gallery. Only now is it written to
+ * SillyTavern's image store.
+ */
+async function workbenchAccept() {
+    if (!workbench || workbench.busy) return;
+    const attempt = currentAttempt(workbench.session);
+    if (!attempt || attempt.existing) return;
+
+    const context = getContext();
+    const message = context?.chat?.[workbench.messageId];
+    if (!message?.extra?.media) {
+        toastr.error('That message is no longer in the chat.');
+        return;
+    }
+
+    workbench.busy = true;
+    renderWorkbench();
+    try {
+        const url = await saveImageToStorage(attempt.blob);
+        message.extra.media.push(buildMediaAttachment({
+            url,
+            prompt: attempt.prompt,
+            basePrompt: attempt.basePrompt,
+            rules: attempt.stack,
+            seed: attempt.seed,
+            negative: attempt.negative,
+            width: attempt.width,
+            height: attempt.height,
+        }));
+        message.extra.media_index = message.extra.media.length - 1;
+        message.extra.inline_image = false;
+
+        const element = $(`#chat .mes[mesid="${workbench.messageId}"]`);
+        context.appendMediaToMessage(message, element, SCROLL_BEHAVIOR_KEEP);
+        await context.saveChat();
+
+        generationHistory.push({
+            imagePath: url,
+            prompt: attempt.prompt,
+            seed: attempt.seed,
+            timestamp: Date.now(),
+        });
+
+        const discarded = workbench.session.attempts.filter(a => !a.existing).length - 1;
+        workbench.$el.dialog('close');
+        toastr.success(discarded > 0
+            ? `Image added to the chat. ${discarded} other attempt${discarded === 1 ? '' : 's'} discarded.`
+            : 'Image added to the chat.');
+    } catch (err) {
+        toastr.error('Could not save the image: ' + err.message);
+        console.error('[BetterImgGen]', err);
+        workbench.busy = false;
+        renderWorkbench();
+    }
+}
+
+/**
+ * Write the stack on screen over the active config's.
+ *
+ * This is the one place outside the settings modal that commits a config
+ * change, so it is deliberately loud: it states what is replaced and that
+ * Revert cannot bring the old stack back. It is refused while the settings
+ * modal is open, because that modal is holding its own draft of the same
+ * config and would write it back over this on Save.
+ */
+function workbenchSaveStack() {
+    if (!workbench) return;
+    if (settingsModal) {
+        toastr.warning('Close the settings modal first — it is holding its own copy of this config.');
+        return;
+    }
+    const stored = getStoredSettings();
+    const config = getActiveConfig(stored);
+    if (!config) return;
+
+    const stack = workbench.session.draft.stack;
+    if (!stackDiffers(stack, config.loraRules || [])) {
+        toastr.info('This stack already matches the config — nothing to save.');
+        return;
+    }
+
+    const changed = changedRuleIds(stack, config.loraRules || []).size;
+    const removed = removedFromConfig(stack, config.loraRules || []).length;
+    const parts = [];
+    if (changed) parts.push(`${changed} changed or added`);
+    if (removed) parts.push(`${removed} removed`);
+
+    const ok = confirm(
+        `Replace the LoRA stack of "${config.name}" with the ${stack.length} row`
+        + `${stack.length === 1 ? '' : 's'} in this screen?`
+        + (parts.length ? `\n\n${parts.join(', ')}.` : '')
+        + '\n\nThis writes straight to the saved config. Revert in the settings modal will not bring '
+        + 'the old stack back.',
+    );
+    if (!ok) return;
+
+    config.loraRules = stack.map(r => ({ ...r }));
+    saveSettings();
+    renderWorkbench();
+    toastr.success(`LoRA stack saved to "${config.name}".`);
+}
+
+// ── The Edit button on an image in the chat ───────────────
+
+/**
+ * Where to hang the button on one of our messages. The host wraps each image
+ * in `.mes_img_container`; falling back to whatever holds the `img` keeps the
+ * button working on a host that has restyled that.
+ */
+function imageBoxesOf(mes) {
+    const boxes = [...mes.querySelectorAll('.mes_img_container')];
+    if (boxes.length) return boxes;
+    return [...mes.querySelectorAll('img.mes_img')].map(img => img.parentElement).filter(Boolean);
+}
+
+/** Put an Edit button on every image of ours in the chat that lacks one. */
+function decorateImageMessages() {
+    const context = getContext();
+    if (!context?.chat) return;
+
+    for (const mes of document.querySelectorAll('#chat .mes')) {
+        const id = Number(mes.getAttribute('mesid'));
+        if (!Number.isInteger(id)) continue;
+        if (context.chat[id]?.extra?.[BETTERIMGGEN_MESSAGE_FLAG] !== true) continue;
+
+        for (const box of imageBoxesOf(mes)) {
+            if (box.querySelector(`.${EDIT_BUTTON_CLASS}`)) continue;
+            box.classList.add('better-img-gen-img-box');
+            const button = document.createElement('div');
+            button.className = `${EDIT_BUTTON_CLASS} fa-solid fa-sliders`;
+            button.title = 'Edit this image — prompt, LoRAs and seed';
+            box.appendChild(button);
+        }
+    }
+}
+
+/**
+ * Keep the buttons on as the chat re-renders. The host rebuilds message DOM on
+ * swipes, edits, chat switches and lazy loads, and emits no one event that
+ * covers them all, so watch the chat instead of guessing at hooks.
+ *
+ * Our own insertions trigger the observer, but `decorateImageMessages` only
+ * adds a button where there is none, so the extra pass it schedules finds
+ * nothing to do and the loop stops there.
+ */
+function watchChatForImages() {
+    const chat = document.getElementById('chat');
+    if (!chat) {
+        console.warn('[BetterImgGen] No #chat element — the Edit button on images is unavailable.');
+        return;
+    }
+    let queued = false;
+    const observer = new MutationObserver(() => {
+        if (queued) return;
+        queued = true;
+        requestAnimationFrame(() => {
+            queued = false;
+            decorateImageMessages();
+        });
+    });
+    observer.observe(chat, { childList: true, subtree: true });
+    decorateImageMessages();
 }
 
 // ── Generation Orchestrator ───────────────────────────────
@@ -3018,8 +3771,10 @@ function buildLoraPanel(c) {
  * the stack are listed but ticked out, so the list stays a complete picture of
  * what is installed.
  */
-function loraPickerRows(filter) {
-    const inStack = new Set((configDraft?.loraRules || []).map(r => r.model).filter(Boolean));
+function loraPickerRows(filter, inStackModels) {
+    const inStack = inStackModels instanceof Set
+        ? inStackModels
+        : new Set((configDraft?.loraRules || []).map(r => r.model).filter(Boolean));
     const q = String(filter || '').trim().toLowerCase();
     const all = serverOptions(getStoredSettings().cachedLoRAs, '').map(o => o.value);
     const shown = all.filter(f => !q || f.toLowerCase().includes(q));
@@ -3051,11 +3806,15 @@ function loraPickerRows(filter) {
  * The Add-LoRA picker: a searchable, multi-select list of everything the server
  * reported.
  *
+ * @param {Set<string>} [inStackModels] what is already in the stack being added
+ *   to, so it can be listed but ticked out. Defaults to the settings draft's.
+ * @param {string} [title] the dialog title, since the workbench adds to an
+ *   image's stack rather than to the config.
  * @returns {Promise<string[]>} the chosen filenames, empty when cancelled.
  */
-function askLoraFiles() {
+function askLoraFiles(inStackModels, title = 'Add LoRAs to this config') {
     return new Promise(resolve => {
-        const first = loraPickerRows('');
+        const first = loraPickerRows('', inStackModels);
         const $dlg = $(`
             <div class="better-img-gen-dialog">
                 <div class="better-img-gen-field-hint" style="margin:0 0 9px;">
@@ -3078,7 +3837,7 @@ function askLoraFiles() {
         // would throw them away. Remember them and put them back.
         $dlg.on('input', '#better-img-gen-pick-search', function () {
             const ticked = new Set($dlg.find('#better-img-gen-pick-list input:checked').map((_, el) => el.value).get());
-            const next = loraPickerRows(this.value);
+            const next = loraPickerRows(this.value, inStackModels);
             $dlg.find('#better-img-gen-pick-list').html(next.html);
             $dlg.find('#better-img-gen-pick-count').text(next.note);
             $dlg.find('#better-img-gen-pick-list input').each((_, el) => {
@@ -3087,7 +3846,7 @@ function askLoraFiles() {
         });
 
         $dlg.dialog({
-            title: 'Add LoRAs to this config',
+            title,
             modal: true,
             width: 560,
             height: 520,

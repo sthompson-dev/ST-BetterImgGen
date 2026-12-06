@@ -85,6 +85,19 @@ export function selectActiveLoras(rules, prompt) {
  * it itself, and a duplicated tag silently doubles its weight.
  */
 export function applyLoraTriggers(prompt, activeRules) {
+    const additions = pendingLoraTriggers(prompt, activeRules);
+    if (additions.length === 0) return String(prompt ?? '');
+    return `${additions.join(', ')}, ${prompt}`;
+}
+
+/**
+ * The trigger words `applyLoraTriggers` would add to this prompt, in order.
+ *
+ * Separate from applying them because the workbench shows the user what the
+ * stack is about to contribute while they are still editing, and reading that
+ * back out of the finished string would mean trusting its punctuation.
+ */
+export function pendingLoraTriggers(prompt, activeRules) {
     const seen = new Set();
     const additions = [];
     for (const rule of activeRules || []) {
@@ -96,8 +109,7 @@ export function applyLoraTriggers(prompt, activeRules) {
             additions.push(trigger);
         }
     }
-    if (additions.length === 0) return String(prompt ?? '');
-    return `${additions.join(', ')}, ${prompt}`;
+    return additions;
 }
 
 /** One line per active row, for the console: `name @ 0.4/0.4 (always)`. */

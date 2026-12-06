@@ -8,6 +8,7 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 - **Prompt Formats** — Each config asks the LLM for Danbooru tags or natural-language prompts
 - **Modes and Templates** — Each config has its own modes (Current Scene, Custom, No Context, Portraits, plus your own); a shared template library to start them from
 - **LoRA Stack** — An ordered stack of LoRAs per config, each switched on or off with its own strength; style LoRAs stay always on while scene LoRAs fire on prompt keywords, and their trigger words are added to the prompt for you. Add LoRAs from a searchable list of what the server has, and pick trigger words from the tag frequencies read out of the LoRA file itself
+- **Image Workbench** — an advanced edit screen on every generated image: the image and its attempts beside the prompt, the seed and the LoRA stack. Tweak, regenerate and compare, with the seed locked so a difference is your edit and not new noise; attempts are held in the screen until you accept one, and the stack you arrive at can be saved back over the config's
 - **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
 - **Wand Menu** — Generate, configure and manage character tags from the extensions bar
@@ -33,6 +34,7 @@ SillyTavern/
 │                   ├── config-draft.js
 │                   ├── prompt-pipeline.js
 │                   ├── lora-stack.js
+│                   ├── image-workbench.js
 │                   └── style.css
 ```
 
@@ -100,6 +102,21 @@ Use **New** or **Duplicate** in the config bar to set up another model, and the 
 Open the wand menu in the extensions bar and choose **Generate Image**. Pick a mode of the active config;
 Portraits asks for a character name, Custom and No Context ask for a description.
 
+### Adjusting an image
+
+Hover a generated image in the chat and press the slider button in its corner to open the **Image Workbench**.
+The image and every attempt you make sit beside the prompt, the seed and the LoRA stack that produced it.
+
+- Switch LoRAs on and off, drag their strengths, add or remove rows, then **Regenerate** (or `Ctrl+Enter`)
+- The seed is **locked** by default, so a change in the result is your edit rather than fresh noise
+- Trigger words are re-derived from the active rows on every attempt, so swapping a LoRA never leaves the
+  previous one's triggers behind in the prompt
+- Attempts are held in the screen — nothing reaches the chat, or SillyTavern's image store, until **Accept**
+- **Save stack to config** writes the stack you ended up with over the active config's, for every future image
+
+Images generated before this version carry no stack, so the workbench falls back to the active config's and
+says so.
+
 ## Development
 
 Files are structured for direct use in SillyTavern's third-party extension system:
@@ -112,6 +129,7 @@ better-img-gen/
 ├── config-draft.js              — Settings modal draft and config actions
 ├── prompt-pipeline.js           — Prompt replacement passes
 ├── lora-stack.js                — LoRA selection, trigger words, LoRA Loader state
+├── image-workbench.js           — Per-image record, attempt session, config diffing
 ├── tests/                       — node --test tests/<file>.test.js
 ├── style.css                    — UI styles
 ├── st-betterimgen.cjs           — ST server plugin (ComfyUI proxy)
