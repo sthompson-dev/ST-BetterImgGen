@@ -400,36 +400,125 @@
 
 /* ── jQuery UI Dialog Overrides ────────────────────────── */
 
+/* Every dialog this extension opens is given dialogClass:
+   'better-img-gen-dialog', so these rules replace jQuery UI's light default
+   theme wholesale — without the class the chrome stays light grey while the
+   content inside it is dark. */
+
 .ui-dialog.better-img-gen-dialog {
     background: #1e1b18;
+    background-image: none;
     border: 1px solid #5a4a3a;
     border-radius: 4px;
     padding: 0;
+    color: #d4c4a8;
 }
 
 .ui-dialog.better-img-gen-dialog .ui-dialog-titlebar {
     background: #2f2a26;
+    background-image: none;
+    border: none;
     border-bottom: 1px solid #3d3530;
     color: #e08a4e;
     font-family: 'Consolas', 'Courier New', monospace;
     font-size: 14px;
+    font-weight: normal;
     padding: 8px 16px;
     border-radius: 4px 4px 0 0;
 }
 
+.ui-dialog.better-img-gen-dialog .ui-dialog-title {
+    color: #e08a4e;
+}
+
+/* jQuery UI draws the ✕ as a sprite from its own light theme image, which is
+   all but invisible here. Hide the sprite and draw the glyph instead. */
 .ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close {
     background: none;
+    background-image: none;
     border: none;
+    box-shadow: none;
     color: #8a7a60;
+    width: 22px;
+    height: 22px;
+    right: 10px;
+    margin-top: -11px;
+    padding: 0;
+    text-indent: 0;
+    overflow: hidden;
+    /* The button also carries the literal text "Close" next to the sprite;
+       collapsing the font size hides it so only the glyph below shows. */
+    font-size: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close .ui-icon,
+.ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close .ui-button-icon-space {
+    display: none;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close::before {
+    content: '✕';
+    font-size: 13px;
+    line-height: 1;
 }
 
 .ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close:hover {
+    background: #3d3530;
+    border: none;
     color: #e08a4e;
 }
 
 .ui-dialog.better-img-gen-dialog .ui-dialog-content {
     padding: 0;
     background: #1e1b18;
+    color: #d4c4a8;
+}
+
+/* Dialogs built with jQuery UI's `buttons` option get its button pane; the
+   buttons in it are jQuery UI widgets, not our own .better-img-gen-btn. */
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane {
+    background: #2f2a26;
+    background-image: none;
+    border: none;
+    border-top: 1px solid #3d3530;
+    margin: 0;
+    padding: 8px 12px;
+    border-radius: 0 0 4px 4px;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane .ui-button,
+.ui-dialog.better-img-gen-dialog .menu-button {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 12px;
+    padding: 4px 12px;
+    background: #3d3530;
+    background-image: none;
+    color: #d4c4a8;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane .ui-button:hover,
+.ui-dialog.better-img-gen-dialog .menu-button:hover {
+    background: #5a4a3a;
+    border-color: #5a4a3a;
+    color: #e08a4e;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane .ui-button:focus,
+.ui-dialog.better-img-gen-dialog .menu-button:focus {
+    outline: none;
+    border-color: #e08a4e;
+}
+
+/* Another sprite from the light theme, a pale triangle on the dark corner. */
+.ui-dialog.better-img-gen-dialog .ui-resizable-handle {
+    background-image: none;
 }
 
 /* ── Generation Settings Grid ──────────────────────────── */

@@ -379,6 +379,7 @@ function showWandMenuDialog() {
 
     $('body').append(dialogHtml);
     const dlg = $('#better-img-gen-wand-dialog').dialog({
+        dialogClass: 'better-img-gen-dialog',
         width: 320,
         modal: true,
         close: function () {
@@ -1764,6 +1765,7 @@ function openImageWorkbench(messageId) {
 
     document.body.insertAdjacentHTML('beforeend', workbenchHtml());
     workbench.$el = $(`#${WORKBENCH_ID}`).dialog({
+        dialogClass: 'better-img-gen-dialog',
         title: `Edit Image — ${config?.name || 'no config'}`,
         width: Math.min(1120, Math.max(820, window.innerWidth - 80)),
         height: Math.min(760, Math.max(560, window.innerHeight - 80)),
@@ -2531,6 +2533,7 @@ async function showPromptEditor(prompt) {
 
         $('body').append(editorHtml);
         const dlg = $('#better-img-gen-prompt-editor').dialog({
+            dialogClass: 'better-img-gen-dialog',
             width: 600,
             modal: true,
             buttons: [
@@ -2588,6 +2591,7 @@ function openTagGenerationDialog(presetName = '') {
 
     $('body').append(dialogHtml);
     const dlg = $('#better-img-gen-tag-dialog').dialog({
+        dialogClass: 'better-img-gen-dialog',
         width: 400,
         modal: true,
         close: function() { $(this).dialog('destroy').remove(); }
@@ -2717,6 +2721,7 @@ function showGenerateImageDialog(preselectedModeId = '') {
 
     $('body').append(dialogHtml);
     const dlg = $('#better-img-gen-generate-dialog').dialog({
+        dialogClass: 'better-img-gen-dialog',
         width: 450,
         modal: true,
         close: function() { $(this).dialog('destroy').remove(); }
@@ -2836,6 +2841,7 @@ function openSettingsModal() {
     document.body.insertAdjacentHTML('beforeend', html);
 
     settingsModal = $(`#${MODAL_ID}`).dialog({
+        dialogClass: 'better-img-gen-dialog',
         title: 'Better Image Generation Settings',
         width: 900,
         height: 680,
@@ -3108,6 +3114,7 @@ function askConfigDetails({ title, okLabel, name, withDialect = false, dialect =
         };
 
         $dlg.dialog({
+            dialogClass: 'better-img-gen-dialog',
             title,
             modal: true,
             width: 380,
@@ -3966,6 +3973,7 @@ function askLoraFiles(inStackModels, title = 'Add LoRAs to this config') {
         });
 
         $dlg.dialog({
+            dialogClass: 'better-img-gen-dialog',
             title,
             modal: true,
             width: 560,
@@ -4056,6 +4064,7 @@ function askLoraTriggers(filename, selected) {
         $dlg.on('click', '#better-img-gen-trig-none', () => $dlg.find('.better-img-gen-chip').removeClass('sel'));
 
         $dlg.dialog({
+            dialogClass: 'better-img-gen-dialog',
             title: `Trigger words — ${loraDisplayName(filename)}`,
             modal: true,
             width: 560,
@@ -4375,6 +4384,7 @@ function askCardToLink() {
         });
 
         $dlg.dialog({
+            dialogClass: 'better-img-gen-dialog',
             title: 'Link a card to a config',
             modal: true,
             width: 520,
