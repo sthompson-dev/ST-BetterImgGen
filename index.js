@@ -8,7 +8,7 @@ import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
 import {
     normalizeSettings, createSettingsView, getActiveConfig, makeId,
-    createLoraRule, splitLoraList, LORA_STRENGTH_MIN, LORA_STRENGTH_MAX,
+    createLoraRule, splitLoraList, LORA_STRENGTH_MIN, LORA_STRENGTH_MAX, BASE_MODELS,
 } from './settings-model.js';
 import {
     createDraft, dirtyPanels, isDirty, validateDraft, commitDraft,
@@ -3648,6 +3648,32 @@ function templateOptionsHtml() {
         .join('');
 }
 
+/**
+ * Display names for the stored base model ids. UI-layer only: the config keeps
+ * the id, so renaming one here changes nothing that was saved.
+ */
+const BASE_MODEL_LABELS = {
+    sd15: 'Stable Diffusion 1.5',
+    sdxl: 'SDXL',
+    pony: 'Pony Diffusion V6 XL',
+    illustrious: 'Illustrious',
+    noobai: 'NoobAI-XL',
+    anima: 'Anima',
+    flux1: 'FLUX.1',
+    flux2: 'FLUX.2',
+    chroma: 'Chroma',
+    qwen_image: 'Qwen-Image',
+    hidream: 'HiDream I1',
+    z_image: 'Z-Image',
+    moss_image: 'MOSS Image',
+    nano_banana: 'Nano Banana',
+    gpt_image: 'GPT Image',
+    seedream: 'Seedream',
+    krea2: 'Krea 2',
+    krea3: 'Krea 3',
+    other: '— Not set —',
+};
+
 function buildGenerationPanel(c) {
     const s = getStoredSettings();
     const number = (label, key, attrs) => `
@@ -3660,6 +3686,16 @@ function buildGenerationPanel(c) {
         <div class="better-img-gen-field">
             <label>${label}</label>
             ${serverSelectHtml(items, c[key], emptyLabel, `data-draft-key="${key}"`)}
+        </div>`;
+    // Not a server list: a fixed enum the user picks from, so it builds its own
+    // options rather than going through serverSelectHtml.
+    const baseModelSelect = () => `
+        <div class="better-img-gen-field">
+            <label>Base Model</label>
+            <select class="better-img-gen-select" data-draft-key="baseModel">
+                ${BASE_MODELS.map(id => `<option value="${id}"${c.baseModel === id ? ' selected' : ''}>`
+                    + `${escapeHtml(BASE_MODEL_LABELS[id] || id)}</option>`).join('')}
+            </select>
         </div>`;
 
     return `
@@ -3700,6 +3736,7 @@ function buildGenerationPanel(c) {
             <div class="better-img-gen-section-title">⚙ Generation Settings</div>
             <div class="better-img-gen-settings-grid">
                 ${select('Model', 'model', s.cachedModels, '— Select —')}
+                ${baseModelSelect()}
                 ${select('VAE', 'vae', s.cachedVAEs, '— None —')}
                 ${select('Sampler', 'sampler', s.cachedSamplers, '— Default —')}
                 ${select('Scheduler', 'scheduler', s.cachedSchedulers, '— Default —')}

@@ -18,6 +18,22 @@ export const SETTINGS_VERSION = 2;
 
 export const DIALECTS = ['tags', 'prose'];
 
+/**
+ * What a config's checkpoint was built from. Stored as a bare id and nothing
+ * else: display names live in the UI, and no architecture or compatibility
+ * data is kept here.
+ *
+ * It cannot be detected from the checkpoint — Illustrious, NoobAI, Pony and
+ * base SDXL share one architecture, and the hash lookup that would tell them
+ * apart is unavailable — so the user picks it.
+ */
+export const BASE_MODELS = [
+    'sd15', 'sdxl', 'pony', 'illustrious', 'noobai', 'anima', 'flux1', 'flux2', 'chroma',
+    'qwen_image', 'hidream', 'z_image', 'moss_image', 'nano_banana', 'gpt_image',
+    'seedream', 'krea2', 'krea3', 'other',
+];
+const BASE_MODEL_SET = new Set(BASE_MODELS);
+
 /** How a LoRA row decides whether it applies to a generation. */
 export const LORA_MODES = ['always', 'keyword'];
 
@@ -31,7 +47,7 @@ export const LORA_STRENGTH_MAX = 4;
 
 /** Keys stored on each config rather than at the top level. */
 export const PER_CONFIG_KEYS = [
-    'model', 'vae', 'sampler', 'scheduler',
+    'model', 'baseModel', 'vae', 'sampler', 'scheduler',
     'steps', 'cfgScale', 'width', 'height', 'denoisingStrength', 'seed', 'clipSkip',
     'workflowJson', 'stylePrefix', 'negativePrompt', 'loraRules',
 ];
@@ -54,6 +70,9 @@ const DIALECT_SEEDS = {
 /** Per-config values that do not depend on dialect. */
 const CONFIG_VALUE_DEFAULTS = {
     model: '',
+    // Unset rather than guessed: a wrong base is worse than none, and every
+    // config that existed before this key did has no answer to give.
+    baseModel: 'other',
     vae: '',
     sampler: '',
     scheduler: '',
@@ -340,6 +359,9 @@ function normalizeConfig(input, index) {
         if (config[key] === undefined) config[key] = configDefault(key, dialect);
     }
     if (typeof config.workflowJson !== 'string') config.workflowJson = '';
+    // An id dropped from the list, or hand-edited data, must not leave a value
+    // the select cannot show.
+    if (!BASE_MODEL_SET.has(config.baseModel)) config.baseModel = 'other';
     config.loraRules = (Array.isArray(config.loraRules) ? config.loraRules : []).map(normalizeLoraRule);
     config.modes = normalizeModes(config.modes, dialect);
     return config;

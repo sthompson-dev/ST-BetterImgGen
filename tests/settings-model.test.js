@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     normalizeSettings, createSettingsView, getActiveConfig, createConfig,
-    PER_CONFIG_KEYS, FIXED_MODES, SETTINGS_VERSION,
+    PER_CONFIG_KEYS, FIXED_MODES, SETTINGS_VERSION, BASE_MODELS,
 } from '../settings-model.js';
 
 /** A v1 store as it looks after real use: tuned values, an edited and an extra template. */
@@ -61,8 +61,10 @@ test('v1 migration moves every per-config value into one "Default" tags config',
     // loraRules is the one per-config key that is rewritten rather than copied:
     // v1 rows carry `lora`/`strength`, which the LoRA stack reads as
     // `model`/`sm`/`sc`. Its own test below covers the conversion.
+    // A per-config key added after v1 has nothing in the fixture to keep; it
+    // takes its default instead, and gets its own test.
     for (const key of PER_CONFIG_KEYS) {
-        if (key === 'loraRules') continue;
+        if (key === 'loraRules' || !(key in v1)) continue;
         assert.deepEqual(config[key], v1[key], `config.${key} keeps the v1 value`);
     }
 });
@@ -273,4 +275,42 @@ test('a malformed card-link map does not survive a load', () => {
     for (const bad of ['nope', 42, null, []]) {
         assert.deepEqual(normalizeSettings({ configLinks: bad }).settings.configLinks, {});
     }
+});
+
+// ── Base model ────────────────────────────────────────────
+
+test('a new config starts with no base model picked', () => {
+    assert.equal(createConfig({ name: 'Fresh' }).baseModel, 'other');
+    assert.ok(PER_CONFIG_KEYS.includes('baseModel'));
+});
+
+test('base model is per-config, not universal', () => {
+    const { settings } = normalizeSettings({
+        configs: [
+            { id: 'a', name: 'Anime', baseModel: 'illustrious' },
+            { id: 'b', name: 'Photo', baseModel: 'flux1' },
+        ],
+        activeConfigId: 'a',
+    });
+    assert.deepEqual(settings.configs.map(c => c.baseModel), ['illustrious', 'flux1']);
+    assert.equal(settings.baseModel, undefined);
+});
+
+test('every id in the enum survives a round trip', () => {
+    for (const id of BASE_MODELS) {
+        const { settings } = normalizeSettings({ configs: [{ id: 'c', name: 'C', baseModel: id }] });
+        assert.equal(settings.configs[0].baseModel, id);
+    }
+});
+
+test('a base model that is not in the enum falls back to "other"', () => {
+    for (const bad of ['sdxl_turbo', '', null, 42, undefined, { id: 'sdxl' }]) {
+        const { settings } = normalizeSettings({ configs: [{ id: 'c', name: 'C', baseModel: bad }] });
+        assert.equal(settings.configs[0].baseModel, 'other');
+    }
+});
+
+test('v1 data, which predates the key, migrates to no base model picked', () => {
+    const { settings } = normalizeSettings(v1Fixture());
+    assert.equal(settings.configs[0].baseModel, 'other');
 });
