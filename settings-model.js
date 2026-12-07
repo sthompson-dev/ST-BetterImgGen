@@ -8,7 +8,7 @@
 //   { _version: 2, <universal keys>, activeConfigId, configs: [Config] }
 //   Config = { id, name, dialect: 'tags' | 'prose', <per-config keys>, modes: [Mode] }
 //   Mode   = { id, name, instruction, fixedKey, needsCharacter, needsFreeText, usesChatContext }
-//   Lora   = { id, model, on, mode: 'always' | 'keyword', keywords, sm, sc, linked, triggers }
+//   Lora   = { id, model, on, mode: 'always' | 'keyword', keywords, useWhen, sm, sc, linked, triggers }
 //   configLinks = { "<card avatar filename>": { configId, label } }
 // ============================================================
 
@@ -191,7 +191,7 @@ export function createLoraRule(overrides = {}) {
  * Three generations of data land here:
  *   v1          { keywords, lora, strength }
  *   early v2    { keywords, model, replacement }
- *   current     { id, model, on, mode, keywords, sm, sc, linked, triggers }
+ *   current     { id, model, on, mode, keywords, useWhen, sm, sc, linked, triggers }
  *
  * `lora` → `model` and `strength` → `sm`/`sc` recover v1 rows, which the
  * earlier normaliser never converted — it only checked that `loraRules` was an
@@ -221,6 +221,10 @@ export function normalizeLoraRule(input) {
         on: raw.on !== false,
         mode,
         keywords,
+        // The condition this row is described to the LLM by, in the user's own
+        // words. Empty — which is what every row stored before this existed
+        // normalises to — keeps the row out of the [[loras]] list entirely.
+        useWhen: typeof raw.useWhen === 'string' ? raw.useWhen : '',
         sm,
         sc,
         // Linked means "one strength drives both". Mismatched stored values say

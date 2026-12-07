@@ -19,6 +19,7 @@ import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositiv
 import {
     selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack,
     pendingLoraTriggers, loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
+    buildLoraGuidance, loraGuidanceLines, guidedLoraRows, unnameableLoraRows,
 } from './lora-stack.js';
 import {
     buildImageRecord, readImageRecord, changedRuleIds, removedFromConfig, stackDiffers,
@@ -2350,7 +2351,12 @@ function workbenchSaveStack() {
     );
     if (!ok) return;
 
-    config.loraRules = stack.map(r => ({ ...r }));
+    // `useWhen` describes a row to the LLM and so plays no part in rendering an
+    // image: the workbench neither stores nor edits it. Carry the config's own
+    // text across by row id rather than writing the row out whole, which would
+    // blank every condition the user has written.
+    const conditions = new Map((config.loraRules || []).map(r => [r.id, r.useWhen]));
+    config.loraRules = stack.map(r => ({ ...r, useWhen: conditions.get(r.id) || '' }));
     saveSettings();
     renderWorkbench();
     toastr.success(`LoRA stack saved to "${config.name}".`);
@@ -2461,8 +2467,12 @@ async function generateImage(modeId, inputs = {}, configId = null) {
     toastr.info('Generating...');
 
     try {
-        // 1. Pass 1: fill [[CharacterName]] / [[prompt]], add chat context if the mode uses it
-        const instruction = buildModeInstruction(mode, inputs);
+        // 1. Pass 1: fill [[loras]] / [[CharacterName]] / [[prompt]], add chat
+        // context if the mode uses it
+        const instruction = buildModeInstruction(mode, {
+            ...inputs,
+            loraGuidance: buildLoraGuidance(config.loraRules),
+        });
         const chatContext = mode.usesChatContext ? getChatContext() : '';
         const llmPrompt = buildLlmPrompt(instruction, chatContext);
         console.log(`[BetterImgGen] Config "${config.name}" (${config.dialect}), mode "${mode.name}". Full LLM prompt being sent:\n` + llmPrompt);
@@ -3220,6 +3230,9 @@ function wireModesPanel($modal) {
         if (mode.fixedKey && field !== 'instruction') return;
         mode[field] = this.type === 'checkbox' ? this.checked : this.value;
         if (field === 'name') $(this).closest('.better-img-gen-card').find('.better-img-gen-mode-title').text(this.value);
+        // The LoRA panel names the modes that contain [[loras]]; both panels
+        // exist at once, so that line goes stale unless it is redrawn here.
+        if (field === 'instruction' || field === 'name') refreshLoraGuidancePreview();
         updateDraftState();
     });
 
@@ -3231,6 +3244,7 @@ function wireModesPanel($modal) {
         if (mode.instruction.trim() && !confirm(`Replace the text of "${mode.name}" with the "${template.name}" template?`)) return;
         loadTemplateIntoMode(configDraft, mode.id, template);
         $(this).closest('.better-img-gen-card').find('[data-mode-field="instruction"]').val(mode.instruction);
+        refreshLoraGuidancePreview();
         updateDraftState();
     });
 
@@ -3240,6 +3254,7 @@ function wireModesPanel($modal) {
         setPanelHtml('modes', buildModesPanel(configDraft));
         const card = $modal.find(`[data-mode-id="${mode.id}"]`).addClass('expanded');
         card[0]?.scrollIntoView({ block: 'nearest' });
+        refreshLoraGuidancePreview(); // a template may bring [[loras]] with it
         updateDraftState();
     });
 
@@ -3249,6 +3264,7 @@ function wireModesPanel($modal) {
         try {
             removeMode(configDraft, mode.id);
             $(this).closest('.better-img-gen-card').remove();
+            refreshLoraGuidancePreview();
             updateDraftState();
         } catch (err) {
             toastr.error(err.message);
@@ -3283,7 +3299,7 @@ function wireLoraPanel($modal) {
         const q = String(text || '').trim().toLowerCase();
         $modal.find('#better-img-gen-lora-list .better-img-gen-lora-card').each((_, el) => {
             const rule = configDraft.loraRules.find(r => r.id === el.dataset.loraId);
-            const haystack = `${rule?.model || ''} ${rule?.keywords || ''} ${rule?.triggers || ''}`.toLowerCase();
+            const haystack = `${rule?.model || ''} ${rule?.keywords || ''} ${rule?.triggers || ''} ${rule?.useWhen || ''}`.toLowerCase();
             el.hidden = q !== '' && !haystack.includes(q);
         });
     };
@@ -3293,11 +3309,26 @@ function wireLoraPanel($modal) {
         const keyword = rule.mode === 'keyword';
         $card.toggleClass('off', !rule.on);
         $card.find('.better-img-gen-lora-name').text(loraDisplayName(rule.model));
-        $card.find('.better-img-gen-card-title .better-img-gen-badge')
+        $card.find('.better-img-gen-lora-mode-badge')
             .text(keyword ? 'triggered' : 'always')
             .toggleClass('triggered', keyword).toggleClass('always', !keyword);
         $card.find('.better-img-gen-lora-readout').text(loraStrengthLabel(rule));
         $('#better-img-gen-lora-summary').text(loraSummaryText(configDraft.loraRules));
+        refreshGuidance($card, rule);
+    };
+
+    /**
+     * The guidance badge, the composed line under "Use when", and the panel's
+     * preview. Rebuilt in place rather than by redrawing the card, which would
+     * take the focus out of the field being typed into.
+     */
+    const refreshGuidance = ($card, rule) => {
+        $card.find('.better-img-gen-lora-guide-badge').remove();
+        const badge = loraGuidanceBadge(rule);
+        if (badge) $card.find('.better-img-gen-lora-readout').before(badge);
+        $card.find('.better-img-gen-lora-sent').text(loraGuidanceSample(rule));
+        $card.find('.better-img-gen-lora-nokw').prop('hidden', !loraNeedsKeyword(rule));
+        refreshLoraGuidancePreview();
     };
 
     $modal.on('input', '#better-img-gen-lora-filter', function () { applyFilter(this.value); });
@@ -3747,6 +3778,8 @@ function buildModesPanel(c) {
                 The generate dialog lists these modes. The four fixed modes are in every config; add your own below.
                 [[prompt]] is replaced by the text typed in the dialog and [[CharacterName]] by the character name.
                 ${c.dialect === 'tags' ? 'Ask the LLM to write each character as [[Name]] so their stored tags are added.' : ''}
+                [[loras]] is replaced by the themes of this config's triggered LoRAs, so the LLM can aim for their
+                keywords — fill in "Use when" on a row under 🎨 LoRA Stack to describe it.
             </div>
             <div id="better-img-gen-mode-list">${cards}</div>
             <div class="better-img-gen-mode-actions">
@@ -3805,6 +3838,71 @@ function loraTriggerStrip(rule) {
     `;
 }
 
+/** Is this a row with a condition written but no keyword to name it by? */
+function loraNeedsKeyword(rule) {
+    return unnameableLoraRows([rule]).length > 0;
+}
+
+/**
+ * The line this row would contribute to `[[loras]]`, with both halves stubbed
+ * when empty so the shape is visible before either is filled in.
+ */
+function loraGuidanceSample(rule) {
+    const keywords = splitLoraList(rule.keywords).join(', ') || 'keywords';
+    return `${keywords} - ${String(rule.useWhen || '').trim() || 'your text here'}`;
+}
+
+/** `guided`, or `needs a keyword` for a row that cannot be listed. */
+function loraGuidanceBadge(rule) {
+    if (guidedLoraRows([rule]).length > 0) {
+        return '<span class="better-img-gen-badge better-img-gen-lora-guide-badge guided"'
+            + ' title="Described to the LLM by [[loras]]">guided</span>';
+    }
+    if (loraNeedsKeyword(rule)) {
+        return '<span class="better-img-gen-badge better-img-gen-lora-guide-badge needs-keyword"'
+            + ' title="Has a condition but no keyword to name it by">needs a keyword</span>';
+    }
+    return '';
+}
+
+/**
+ * The panel's preview of what `[[loras]]` currently expands to, and which
+ * modes would receive it. Without this the feature is invisible until a
+ * generation runs, and a row left out for want of a keyword looks like a bug.
+ */
+function buildLoraGuidancePreview(c) {
+    const lines = loraGuidanceLines(c.loraRules);
+    const unnameable = unnameableLoraRows(c.loraRules);
+    const usedBy = (c.modes || []).filter(m => String(m.instruction || '').includes('[[loras]]'));
+
+    const body = lines.length
+        ? lines.map(l => `<div class="better-img-gen-guide-line">${escapeHtml(l)}</div>`).join('')
+        : '<div class="better-img-gen-guide-empty">Nothing — no triggered row has <em>Use when</em> filled in.</div>';
+
+    const reach = usedBy.length
+        ? `Reaches the LLM in ${usedBy.length} mode${usedBy.length === 1 ? '' : 's'}: `
+            + usedBy.map(m => escapeHtml(m.name)).join(', ') + '.'
+        : 'No mode contains [[loras]], so this list reaches nothing. Add it to a mode under 💬 Modes.';
+    const warn = unnameable.length
+        ? ` <span class="better-img-gen-option-missing">⚠ ${unnameable.length} row`
+            + `${unnameable.length === 1 ? '' : 's'} left out for want of a keyword.</span>`
+        : '';
+
+    return `
+        <div class="better-img-gen-section" id="better-img-gen-lora-guide">
+            <div class="better-img-gen-section-title">What [[loras]] expands to</div>
+            <div class="better-img-gen-guide-preview">${body}</div>
+            <div class="better-img-gen-field-hint">${reach}${warn}</div>
+        </div>
+    `;
+}
+
+/** Redraw that preview in place, from wherever the draft was changed. */
+function refreshLoraGuidancePreview() {
+    const el = document.getElementById('better-img-gen-lora-guide');
+    if (el && configDraft) el.outerHTML = buildLoraGuidancePreview(configDraft);
+}
+
 function buildLoraCard(rule, s, index, total) {
     const keyword = rule.mode === 'keyword';
     return `
@@ -3815,7 +3913,8 @@ function buildLoraCard(rule, s, index, total) {
                         <input type="checkbox" data-lora-field="on"${rule.on ? ' checked' : ''}>
                     </label>
                     <span class="better-img-gen-lora-name">${escapeHtml(loraDisplayName(rule.model))}</span>
-                    <span class="better-img-gen-badge ${keyword ? 'triggered' : 'always'}">${keyword ? 'triggered' : 'always'}</span>
+                    <span class="better-img-gen-badge better-img-gen-lora-mode-badge ${keyword ? 'triggered' : 'always'}">${keyword ? 'triggered' : 'always'}</span>
+                    ${loraGuidanceBadge(rule)}
                     <span class="better-img-gen-lora-readout">${escapeHtml(loraStrengthLabel(rule))}</span>
                 </span>
                 <span class="better-img-gen-lora-controls">
@@ -3847,6 +3946,20 @@ function buildLoraCard(rule, s, index, total) {
                     <input type="text" class="better-img-gen-input" data-lora-field="keywords"
                            value="${escapeHtml(rule.keywords || '')}" placeholder="kissing, hugging, embrace">
                     <div class="better-img-gen-field-hint">Any one of these in the prompt switches this LoRA on. Matched as whole words.</div>
+                </div>
+                <div class="better-img-gen-field better-img-gen-lora-keywords" style="margin-bottom:8px;"${keyword ? '' : ' hidden'}>
+                    <label>Use when</label>
+                    <textarea class="better-img-gen-textarea better-img-gen-lora-usewhen" data-lora-field="useWhen" rows="2"
+                              placeholder="the location is a dungeon, cellar or crypt">${escapeHtml(rule.useWhen || '')}</textarea>
+                    <div class="better-img-gen-field-hint">
+                        The condition, in your own words. Sent to the LLM as
+                        <code class="better-img-gen-lora-sent">${escapeHtml(loraGuidanceSample(rule))}</code>,
+                        so the keyword it is told to write is the one above. Only reaches the LLM in a mode whose
+                        instruction contains [[loras]]. Leave it empty to keep this row off the list.
+                    </div>
+                    <div class="better-img-gen-field-warn better-img-gen-lora-nokw"${loraNeedsKeyword(rule) ? '' : ' hidden'}>
+                        ⚠ No trigger keywords on this row, so there is nothing to name it by — it cannot be listed to the LLM.
+                    </div>
                 </div>
                 ${loraStrengthField('Strength', 'sm', rule.sm)}
                 <label class="better-img-gen-checkbox" style="margin:4px 0 8px;">
@@ -3890,6 +4003,7 @@ function buildLoraPanel(c) {
                 ${cards || '<p style="color:#8a7a60;">No LoRAs yet. Press "+ Add LoRA" to build a stack.</p>'}
             </div>
         </div>
+        ${buildLoraGuidancePreview(c)}
     `;
 }
 

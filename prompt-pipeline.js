@@ -7,7 +7,8 @@
 //
 // Passes, in order:
 //   1. Input substitution on the mode's instruction, before the LLM call:
-//      [[prompt]] → typed text, [[CharacterName]] → typed character name.
+//      [[loras]] → the LoRA theme list, [[prompt]] → typed text,
+//      [[CharacterName]] → typed character name.
 //   2. Character substitution on the LLM's output: [[Name]] → stored tags,
 //      only under the `tags` dialect. Unmatched names become the bare name.
 //   3. Style prefix prepended.
@@ -17,6 +18,33 @@
 const PROMPT_PLACEHOLDER = /\[\[prompt\]\]/g;
 const CHARACTER_NAME_PLACEHOLDER = /\[\[CharacterName\]\]/g;
 const BRACKETED_NAME = /\[\[([^\[\]]+)\]\]/g;
+
+export const LORA_PLACEHOLDER = '[[loras]]';
+
+/**
+ * Put the LoRA theme list where `[[loras]]` sits.
+ *
+ * With nothing to list, the placeholder's whole paragraph goes with it. The
+ * text around it is a sentence introducing a list — "use the list below to
+ * target specific themes" — and leaving that behind pointing at nothing is
+ * worse than losing it, which is the state every mode is in until the first
+ * `Use when` is filled in. A paragraph is what the user sees as the unit: the
+ * run of lines between blank lines.
+ *
+ * split/join rather than String.replace: a `$&` or `$1` in the user's own
+ * `Use when` text would otherwise be read as a replacement pattern.
+ */
+export function applyLoraGuidance(instruction, guidance) {
+    const text = String(instruction || '');
+    if (!text.includes(LORA_PLACEHOLDER)) return text;
+    const block = String(guidance || '').trim();
+    if (block) return text.split(LORA_PLACEHOLDER).join(block);
+    return text
+        .split(/\n[ \t]*\n/)
+        .filter(paragraph => !paragraph.includes(LORA_PLACEHOLDER))
+        .join('\n\n')
+        .trim();
+}
 
 /**
  * What a mode still needs from the user before it can run.
@@ -32,11 +60,20 @@ export function missingModeInput(mode, { characterName = '', freeText = '' } = {
  * Pass 1. Fill the mode's input placeholders. Typed input is mandatory for a
  * mode that asks for it: if the mode's text has no placeholder for it, the
  * input is appended rather than silently dropped.
+ *
+ * `loraGuidance` is the block `[[loras]]` becomes, from `buildLoraGuidance`.
+ * Unlike the two inputs it is never appended when the mode has no placeholder
+ * for it: that is how a mode opts out, and appending would change what every
+ * existing mode sends the moment one LoRA row is described.
  */
-export function buildModeInstruction(mode, { characterName = '', freeText = '' } = {}) {
+export function buildModeInstruction(mode, { characterName = '', freeText = '', loraGuidance = '' } = {}) {
     let instruction = typeof mode.instruction === 'string' ? mode.instruction : '';
     const name = characterName.trim();
     const text = freeText.trim();
+
+    // Before the typed input, so text the user types can neither introduce the
+    // placeholder nor land inside the list.
+    instruction = applyLoraGuidance(instruction, loraGuidance);
 
     if (mode.needsCharacter) {
         if (instruction.includes('[[CharacterName]]')) {

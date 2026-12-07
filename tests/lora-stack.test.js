@@ -7,6 +7,7 @@ import {
     loraStrength, loraClipStrength, loraDisplayName, describeLoraStack,
     findPixaromaNode, parsePixaromaState, buildPixaromaState, writePixaromaState,
     applyLoraStack, markLikelyTriggers, PIXAROMA_CLASS, PIXAROMA_STATE_INPUT,
+    buildLoraGuidance, loraGuidanceLines, guidedLoraRows, unnameableLoraRows,
 } from '../lora-stack.js';
 import { createLoraRule, normalizeLoraRule } from '../settings-model.js';
 
@@ -471,4 +472,83 @@ test('counts are carried through and malformed entries are dropped', () => {
 test('no tag data suggests nothing at all', () => {
     assert.deepEqual(markLikelyTriggers(undefined), []);
     assert.deepEqual(markLikelyTriggers([]), []);
+});
+
+// ── Telling the LLM which themes are available ────────────
+
+const guided = (overrides) => row({ mode: 'keyword', ...overrides });
+
+test('a described row becomes one line, labelled by its own keywords', () => {
+    const rules = [guided({
+        model: 'dungeonCore.safetensors',
+        keywords: 'dungeon, dungeon crawl',
+        useWhen: 'the location is a dungeon or crypt',
+    })];
+    assert.equal(buildLoraGuidance(rules), 'dungeon, dungeon crawl - the location is a dungeon or crypt');
+});
+
+test('the label is the keywords the matcher listens for, so the two cannot drift', () => {
+    const rule = guided({
+        model: 'a.safetensors',
+        keywords: 'theme park',
+        useWhen: 'the scene is at a fairground',
+    });
+    const [line] = loraGuidanceLines([rule]);
+    const keyword = line.split(' - ')[0];
+    // The LLM is told to write `keyword`; the keyword matcher must fire on it.
+    assert.ok(matchLoraKeywords(`a crowd, ${keyword}, bright lights`, rule));
+});
+
+test('rows that cannot act on what they are told are left out', () => {
+    const rules = [
+        guided({ model: 'a.safetensors', keywords: 'dungeon', useWhen: 'underground' }),
+        guided({ model: 'b.safetensors', keywords: 'neon', useWhen: '   ' }),  // nothing written
+        guided({ model: 'c.safetensors', keywords: 'rain', useWhen: '' }),     // nothing written
+        guided({ model: 'd.safetensors', keywords: 'forest', useWhen: 'trees', on: false }),
+        guided({ model: '', keywords: 'castle', useWhen: 'a castle' }),        // no LoRA chosen
+        row({ model: 'e.safetensors', mode: 'always', useWhen: 'anything' }),  // applies regardless
+    ];
+    assert.deepEqual(loraGuidanceLines(rules), ['dungeon - underground']);
+});
+
+test('a condition with no keyword to name it by is reported, not silently dropped', () => {
+    const orphan = guided({ model: 'a.safetensors', keywords: '', useWhen: 'a throne room' });
+    const fine = guided({ model: 'b.safetensors', keywords: 'dungeon', useWhen: 'underground' });
+    assert.deepEqual(loraGuidanceLines([orphan, fine]), ['dungeon - underground']);
+    assert.deepEqual(unnameableLoraRows([orphan, fine]).map(r => r.model), ['a.safetensors']);
+    assert.deepEqual(guidedLoraRows([orphan, fine]).map(r => r.model), ['b.safetensors']);
+});
+
+test('described rows keep their stack order, and a stack with none gives nothing', () => {
+    const rules = [
+        guided({ model: 'b.safetensors', keywords: 'park', useWhen: 'a park' }),
+        guided({ model: 'a.safetensors', keywords: 'dungeon', useWhen: 'a dungeon' }),
+    ];
+    assert.equal(buildLoraGuidance(rules), 'park - a park\ndungeon - a dungeon');
+    assert.equal(buildLoraGuidance([]), '');
+    assert.equal(buildLoraGuidance(undefined), '');
+});
+
+test('surrounding whitespace in a condition does not reach the LLM', () => {
+    const rules = [guided({ model: 'a.safetensors', keywords: ' dungeon ,, crypt ', useWhen: '  underground  ' })];
+    assert.equal(buildLoraGuidance(rules), 'dungeon, crypt - underground');
+});
+
+test('rows stored before Use when existed load with it empty and stay silent', () => {
+    const old = normalizeLoraRule({ model: 'a.safetensors', mode: 'keyword', keywords: 'dungeon' });
+    assert.equal(old.useWhen, '');
+    assert.deepEqual(loraGuidanceLines([old]), []);
+    assert.deepEqual(unnameableLoraRows([old]), []);
+    // A non-string in storage must not reach the prompt as "undefined" or "[object Object]".
+    assert.equal(normalizeLoraRule({ model: 'a.safetensors', useWhen: { bad: 1 } }).useWhen, '');
+    assert.equal(normalizeLoraRule({ model: 'a.safetensors', useWhen: null }).useWhen, '');
+});
+
+test('a condition survives a save-and-reload round trip', () => {
+    const rule = normalizeLoraRule({
+        model: 'a.safetensors', mode: 'keyword', keywords: 'dungeon', useWhen: 'underground',
+    });
+    const reloaded = normalizeLoraRule(JSON.parse(JSON.stringify(rule)));
+    assert.equal(reloaded.useWhen, 'underground');
+    assert.deepEqual(loraGuidanceLines([reloaded]), ['dungeon - underground']);
 });

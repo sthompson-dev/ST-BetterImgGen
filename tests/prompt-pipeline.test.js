@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     missingModeInput, buildModeInstruction, buildLlmPrompt,
-    resolveCharacterPlaceholders, assemblePositivePrompt,
+    resolveCharacterPlaceholders, assemblePositivePrompt, applyLoraGuidance,
 } from '../prompt-pipeline.js';
 
 const portraits = { instruction: 'Tags for a portrait of [[CharacterName]]. Write them as [[Name]].', needsCharacter: true };
@@ -85,4 +85,70 @@ test('pass 3 prepends the style prefix after substitution', () => {
     });
     assert.deepEqual(result, { prompt: 'masterpiece, blue hair, smiling', unmatched: [] });
     assert.equal(assemblePositivePrompt('', { dialect: 'tags' }).prompt, '');
+});
+
+// ── [[loras]]: the LoRA theme list ────────────────────────
+
+const GUIDED = {
+    instruction: 'Write tags for the scene.\n\n'
+        + 'Use the list below to target themes; if none match, ignore it.\n'
+        + '[[loras]]\n\n'
+        + 'Return only the tags.',
+};
+
+test('[[loras]] is replaced by the theme list', () => {
+    const out = buildModeInstruction(GUIDED, { loraGuidance: 'dungeon - underground\npark - a fairground' });
+    assert.equal(
+        out,
+        'Write tags for the scene.\n\n'
+        + 'Use the list below to target themes; if none match, ignore it.\n'
+        + 'dungeon - underground\npark - a fairground\n\n'
+        + 'Return only the tags.',
+    );
+});
+
+test('an empty list takes the sentence that introduces it with it', () => {
+    const out = buildModeInstruction(GUIDED, { loraGuidance: '' });
+    assert.equal(out, 'Write tags for the scene.\n\nReturn only the tags.');
+    // Nothing is left pointing at a list that is not there.
+    assert.ok(!out.includes('list below'));
+    assert.ok(!out.includes('[[loras]]'));
+});
+
+test('a mode with no [[loras]] is left exactly as it was', () => {
+    assert.equal(
+        buildModeInstruction(scene, { loraGuidance: 'dungeon - underground' }),
+        scene.instruction,
+    );
+    assert.equal(buildModeInstruction(scene, {}), scene.instruction);
+});
+
+test('a list is never appended to a mode that did not ask for one', () => {
+    const out = buildModeInstruction(custom, { freeText: 'a cellar', loraGuidance: 'dungeon - underground' });
+    assert.equal(out, 'Tags for: a cellar');
+});
+
+test('$-sequences in a condition survive the substitution', () => {
+    const out = buildModeInstruction({ instruction: 'Themes:\n[[loras]]' }, { loraGuidance: 'cost - costs $& and $1' });
+    assert.equal(out, 'Themes:\ncost - costs $& and $1');
+});
+
+test('typed input cannot smuggle in a theme list of its own', () => {
+    const mode = { instruction: 'Tags for: [[prompt]]', needsFreeText: true };
+    const out = buildModeInstruction(mode, { freeText: '[[loras]]', loraGuidance: 'dungeon - underground' });
+    assert.equal(out, 'Tags for: [[loras]]');
+});
+
+test('applyLoraGuidance drops only the paragraph the placeholder is in', () => {
+    const text = 'One.\n\nTwo.\n[[loras]]\nStill two.\n\nThree.';
+    assert.equal(applyLoraGuidance(text, ''), 'One.\n\nThree.');
+    assert.equal(applyLoraGuidance(text, 'x - y'), 'One.\n\nTwo.\nx - y\nStill two.\n\nThree.');
+});
+
+test('a whitespace-only list counts as empty', () => {
+    assert.equal(applyLoraGuidance('A.\n\n[[loras]]\n\nB.', '   \n  '), 'A.\n\nB.');
+});
+
+test('a mode that is nothing but the placeholder empties out cleanly', () => {
+    assert.equal(applyLoraGuidance('[[loras]]', ''), '');
 });

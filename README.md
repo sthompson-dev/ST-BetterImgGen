@@ -9,6 +9,7 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 - **Prompt Formats** — Each config asks the LLM for Danbooru tags or natural-language prompts
 - **Modes and Templates** — Each config has its own modes (Current Scene, Custom, No Context, Portraits, plus your own); a shared template library to start them from
 - **LoRA Stack** — An ordered stack of LoRAs per config, each switched on or off with its own strength; style LoRAs stay always on while scene LoRAs fire on prompt keywords, and their trigger words are added to the prompt for you. Add LoRAs from a searchable list of what the server has, and pick trigger words from the tag frequencies read out of the LoRA file itself
+- **LoRA Themes** — Describe a triggered LoRA with **Use when** and the LLM is told about it through `[[loras]]` before it writes the prompt, so it aims at that row's keyword deliberately instead of hitting it by chance
 - **Image Workbench** — an advanced edit screen on every generated image: the image and its attempts beside the prompt, the seed and the LoRA stack. Tweak, regenerate and compare, with the seed locked so a difference is your edit and not new noise; attempts are held in the screen until you accept one, and the stack you arrive at can be saved back over that of the config the image was made under
 - **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
@@ -119,6 +120,41 @@ The image and every attempt you make sit beside the prompt, the seed and the LoR
 
 Images generated before this version carry no stack, so the workbench falls back to the active config's and
 says so.
+
+### Telling the LLM which LoRA themes exist
+
+A keyword-triggered LoRA only applies when its keyword turns up in the prompt, which until now was left to
+chance: the LLM wrote the prompt knowing nothing about your stack. Fill in **Use when** on a triggered row
+to describe the row's theme, and put `[[loras]]` in a mode's instruction to have the LLM told about it
+before it writes.
+
+```
+Use the list below to target specific themes. If the scene matches one, include
+that keyword in your tags; if none of them match, ignore the list entirely.
+[[loras]]
+```
+
+`[[loras]]` becomes one line per described row, built from the row's own fields:
+
+```
+dungeon, dungeon crawl - the location is a dungeon, cellar, crypt or similar
+theme park, fairground - the scene is set in a theme park or fairground
+```
+
+- The label is the row's **Trigger keywords** verbatim, so the keyword the LLM is told to write is the one
+  the matcher listens for — the two cannot drift apart and leave the LoRA silently never loading
+- Only **triggered** rows that are switched on are listed; an always-on row applies whatever the prompt says
+- Leaving **Use when** empty keeps a row off the list, so nothing changes until you fill one in
+- A row with a condition but no keywords is marked **needs a keyword** and left out: there is nothing to
+  name it by
+- Only modes containing `[[loras]]` send the list, so the stock modes are untouched until you add it
+- With no row described, the placeholder takes its whole paragraph with it, rather than leaving the sentence
+  that introduces the list pointing at nothing
+- The LoRA Stack panel previews the exact list and names the modes that receive it
+
+Expect triggered rows to fire considerably more often afterwards — the model is now aiming at your keywords
+rather than hitting them by accident. If a LoRA turns up where you do not want it, narrow its **Use when**
+rather than its keywords.
 
 ### Linking a config to a character card
 

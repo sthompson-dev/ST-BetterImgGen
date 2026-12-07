@@ -7,7 +7,7 @@
 //
 // Each row of a config's `loraRules` is one LoRA in an ordered stack:
 //
-//   { id, model, on, mode: 'always' | 'keyword', keywords, sm, sc, linked, triggers }
+//   { id, model, on, mode: 'always' | 'keyword', keywords, useWhen, sm, sc, linked, triggers }
 //
 // A row applies when it is switched on, has a LoRA chosen, and either runs in
 // `always` mode (style LoRAs, on for every image this config makes) or in
@@ -117,6 +117,60 @@ export function describeLoraStack(activeRules) {
     return (activeRules || [])
         .map(r => `${loraDisplayName(r.model)} @ ${loraStrength(r.sm)}/${loraClipStrength(r)} (${r.mode === 'keyword' ? 'triggered' : 'always'})`)
         .join(' → ');
+}
+
+// ── Telling the LLM which themes are available ────────────
+//
+// A `keyword` row only applies if its keyword turns up in the prompt, which
+// until now was left to chance: the LLM had no idea the row existed. A row
+// with `useWhen` filled in is described to the LLM before it writes, through
+// the `[[loras]]` placeholder in a mode's instruction.
+//
+// The line is composed here rather than typed whole by the user, so the
+// keyword the LLM is told to write is by construction the keyword
+// `matchLoraKeywords` listens for. A free-text line could drift from the
+// row's keywords, and the failure is silent: the model writes the word it was
+// given, nothing matches, and the LoRA never loads.
+
+/**
+ * The rows described to the LLM, in stack order.
+ *
+ * `always` rows are left out: they apply whatever the prompt says, so listing
+ * them only invites the model to force the theme in. A row needs both its
+ * keywords (to be named by) and `useWhen` (to be explained by) — see
+ * `unnameableLoraRows` for the half-filled case.
+ */
+export function guidedLoraRows(rules) {
+    return (Array.isArray(rules) ? rules : []).filter(rule => (
+        rule && rule.on !== false && rule.model && rule.mode === 'keyword'
+        && String(rule.useWhen || '').trim() !== ''
+        && splitLoraList(rule.keywords).length > 0
+    ));
+}
+
+/**
+ * Rows the user clearly meant to describe but that cannot be: `useWhen` is
+ * written and the keywords are not, so there is no word to tell the LLM to
+ * use. Reported in the panel rather than dropped in silence.
+ */
+export function unnameableLoraRows(rules) {
+    return (Array.isArray(rules) ? rules : []).filter(rule => (
+        rule && rule.on !== false && rule.mode === 'keyword'
+        && String(rule.useWhen || '').trim() !== ''
+        && splitLoraList(rule.keywords).length === 0
+    ));
+}
+
+/** One line per described row: `dungeon, dungeon crawl - the location is …`. */
+export function loraGuidanceLines(rules) {
+    return guidedLoraRows(rules).map(
+        rule => `${splitLoraList(rule.keywords).join(', ')} - ${String(rule.useWhen).trim()}`,
+    );
+}
+
+/** The whole block `[[loras]]` becomes, or '' when no row qualifies. */
+export function buildLoraGuidance(rules) {
+    return loraGuidanceLines(rules).join('\n');
 }
 
 // ── Applying the stack to a workflow ──────────────────────

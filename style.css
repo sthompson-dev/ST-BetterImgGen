@@ -891,6 +891,60 @@
     color: #d9a84e;
 }
 
+/* ── Rows described to the LLM through [[loras]] ─────────── */
+
+.better-img-gen-badge.guided {
+    background: #3a2d1f;
+    border-color: #5a4028;
+    color: #e08a4e;
+}
+
+.better-img-gen-badge.needs-keyword {
+    background: #4a2a2a;
+    border-color: #8a5050;
+    color: #ff8080;
+}
+
+.better-img-gen-lora-usewhen {
+    line-height: 1.5;
+}
+
+/* The composed line, so the user can see what the LLM will be sent. */
+code.better-img-gen-lora-sent {
+    color: #e08a4e;
+    word-break: break-word;
+}
+
+.better-img-gen-field-warn {
+    font-size: 10px;
+    color: #d8b060;
+    margin-top: 3px;
+    line-height: 1.5;
+}
+
+.better-img-gen-guide-preview {
+    background: #191512;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    padding: 8px 10px;
+    margin-bottom: 4px;
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 12px;
+    max-height: 160px;
+    overflow-y: auto;
+}
+
+.better-img-gen-guide-line {
+    color: #e08a4e;
+    line-height: 1.7;
+    word-break: break-word;
+}
+
+.better-img-gen-guide-empty {
+    color: #8a7a60;
+    font-style: italic;
+}
+
 /* ── Trigger words on a row ──────────────────────────────── */
 
 .better-img-gen-trigger-strip {
