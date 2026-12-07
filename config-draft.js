@@ -6,11 +6,12 @@
 // `node --test tests/config-draft.test.js`.
 //
 // Save model (Q11, option A):
-//   - Config panels (Generation / Modes / LoRA Stack) edit a draft of the active
-//     config. Save commits it, Revert throws it away. Generation always reads
-//     the saved config.
+//   - Config panels (Generation / Modes / Style LoRAs) edit a draft of the
+//     active config. Save commits it, Revert throws it away. Generation always
+//     reads the saved config.
 //   - The config name is not part of the draft: Rename applies at once.
-//   - Universal panels write straight to the stored settings.
+//   - Universal panels — Trigger LoRAs among them — write straight to the
+//     stored settings.
 // ============================================================
 
 import { createConfig, makeId, DIALECTS, PER_CONFIG_KEYS } from './settings-model.js';
@@ -245,7 +246,16 @@ export function missingServerValues(config, caches) {
         // Named, not numbered: a stack can be long, and "LoRA rule 14" tells
         // the user nothing about which row to go and look at.
         if (isMissing(rule?.model, caches.cachedLoRAs)) {
-            missing.push({ label: `LoRA ${loraDisplayName(rule.model)}`, value: rule.model });
+            missing.push({ label: `Style LoRA ${loraDisplayName(rule.model)}`, value: rule.model });
+        }
+    });
+    // The universal rows are reported here too: they render through this
+    // config as much as its own do, and a missing file fails the generation
+    // whichever list it came from.
+    (caches.triggerLoras || []).forEach((row) => {
+        if (!Array.isArray(row?.bases) || !row.bases.includes(config.baseModel)) return;
+        if (isMissing(row?.model, caches.cachedLoRAs)) {
+            missing.push({ label: `Trigger LoRA ${loraDisplayName(row.model)}`, value: row.model });
         }
     });
     return missing;

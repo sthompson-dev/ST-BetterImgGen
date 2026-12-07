@@ -4,17 +4,18 @@
 // Pure module, no SillyTavern imports, so the shape and the v1 → v2
 // migration can be tested with `node --test tests/`.
 //
-// Stored shape (v2):
-//   { _version: 2, <universal keys>, activeConfigId, configs: [Config] }
-//   Config = { id, name, dialect: 'tags' | 'prose', <per-config keys>, modes: [Mode] }
-//   Mode   = { id, name, instruction, fixedKey, needsCharacter, needsFreeText, usesChatContext }
-//   Lora   = { id, model, on, mode: 'always' | 'keyword', keywords, useWhen, sm, sc, linked, triggers }
+// Stored shape (v3):
+//   { _version: 3, <universal keys>, activeConfigId, configs: [Config], triggerLoras: [Trigger] }
+//   Config  = { id, name, dialect: 'tags' | 'prose', <per-config keys>, modes: [Mode] }
+//   Mode    = { id, name, instruction, fixedKey, needsCharacter, needsFreeText, usesChatContext }
+//   Style   = { id, model, on, sm, sc, linked, triggers }            (config.loraRules)
+//   Trigger = { id, model, on, bases, keywords, useWhen, sm, sc, linked, triggers }
 //   configLinks = { "<card avatar filename>": { configId, label } }
 // ============================================================
 
 import { normalizeConfigLinks, pruneConfigLinks } from './config-links.js';
 
-export const SETTINGS_VERSION = 2;
+export const SETTINGS_VERSION = 3;
 
 export const DIALECTS = ['tags', 'prose'];
 
@@ -33,9 +34,6 @@ export const BASE_MODELS = [
     'seedream', 'krea2', 'krea3', 'other',
 ];
 const BASE_MODEL_SET = new Set(BASE_MODELS);
-
-/** How a LoRA row decides whether it applies to a generation. */
-export const LORA_MODES = ['always', 'keyword'];
 
 /**
  * Strength bounds. ComfyUI itself accepts a far wider range, but values outside
@@ -155,6 +153,11 @@ const UNIVERSAL_DEFAULTS = {
     // avatar filename. See config-links.js.
     configLinks: {},
 
+    // The universal trigger LoRAs: content LoRAs that fire on a keyword, for
+    // whichever configs their base models cover. Shared by every config, so a
+    // dungeon LoRA is described once rather than once per config.
+    triggerLoras: [],
+
     // Cached ComfyUI data
     cachedModels: [],
     cachedVAEs: [],
@@ -186,11 +189,33 @@ function configDefault(key, dialect) {
 }
 
 // ── LoRA rows ─────────────────────────────────────────────
+//
+// Two kinds of row, in two homes:
+//
+//   Style LoRA    per config, in `config.loraRules`. Applies to every image
+//                 that config makes. It has no "when" to set.
+//   Trigger LoRA  universal, in `settings.triggerLoras`. Applies to any config
+//                 whose base model it is ticked for, and then only when one of
+//                 its keywords turns up in the prompt.
+//
+// Where a row lives is what decides how it fires, so neither shape carries the
+// old `mode` field. The two share everything else about a LoRA — the file, the
+// strengths, the activation tags it needs in the prompt.
 
 /** Split a comma-separated field into trimmed, non-empty parts. */
 export function splitLoraList(value) {
     if (Array.isArray(value)) return value.map(v => String(v).trim()).filter(Boolean);
     return String(value ?? '').split(',').map(v => v.trim()).filter(Boolean);
+}
+
+/** Join two lists into one comma-separated field, keeping first spellings. */
+function joinUnique(...lists) {
+    const seen = new Map();
+    for (const value of lists.flat()) {
+        const key = value.toLowerCase();
+        if (!seen.has(key)) seen.set(key, value);
+    }
+    return [...seen.values()].join(', ');
 }
 
 function clampStrength(value, fallback) {
@@ -199,38 +224,26 @@ function clampStrength(value, fallback) {
     return Math.min(LORA_STRENGTH_MAX, Math.max(LORA_STRENGTH_MIN, n));
 }
 
-/** A new, empty row. Always-on is the common case, so it is the default. */
-export function createLoraRule(overrides = {}) {
-    return normalizeLoraRule({ mode: 'always', on: true, sm: 1, sc: 1, ...overrides });
-}
-
 /**
- * Bring one stored row up to the current shape.
+ * Everything both kinds of row have: which file, whether it is on, how hard it
+ * is applied, and the activation tags prepended to the prompt when it does.
  *
  * Three generations of data land here:
- *   v1          { keywords, lora, strength }
- *   early v2    { keywords, model, replacement }
- *   current     { id, model, on, mode, keywords, useWhen, sm, sc, linked, triggers }
+ *   v1          { lora, strength, keywords }
+ *   v2          { model, mode, keywords, useWhen, sm, sc, linked, triggers }
+ *   current     as above, minus `mode`
  *
- * `lora` → `model` and `strength` → `sm`/`sc` recover v1 rows, which the
- * earlier normaliser never converted — it only checked that `loraRules` was an
- * array, so a v1 user's rules silently lost their LoRA and strength. The old
- * `replacement` text becomes `triggers`: it was swapped into the prompt in
+ * `lora` → `model`, `strength` → `sm`/`sc` and `replacement` → `triggers`
+ * recover v1 rows. The old `replacement` text was swapped into the prompt in
  * place of the keyword, which in practice is what people put there.
  */
-export function normalizeLoraRule(input) {
-    const raw = isPlainObject(input) ? input : {};
-    const keywords = typeof raw.keywords === 'string' ? raw.keywords : splitLoraList(raw.keywords).join(', ');
-    const triggers = raw.triggers !== undefined
-        ? (typeof raw.triggers === 'string' ? raw.triggers : splitLoraList(raw.triggers).join(', '))
-        : (typeof raw.replacement === 'string' ? raw.replacement : '');
-
-    // A row with keywords but no explicit mode came from the keyword-only era.
-    const mode = LORA_MODES.includes(raw.mode) ? raw.mode : (keywords.trim() ? 'keyword' : 'always');
-
+function normalizeCommon(raw) {
     const legacyStrength = raw.strength !== undefined ? clampStrength(raw.strength, 1) : undefined;
     const sm = clampStrength(raw.sm, legacyStrength ?? 1);
     const sc = clampStrength(raw.sc, legacyStrength ?? sm);
+    const triggers = raw.triggers !== undefined
+        ? (typeof raw.triggers === 'string' ? raw.triggers : splitLoraList(raw.triggers).join(', '))
+        : (typeof raw.replacement === 'string' ? raw.replacement : '');
 
     return {
         id: typeof raw.id === 'string' && raw.id ? raw.id : makeId('lora'),
@@ -238,12 +251,6 @@ export function normalizeLoraRule(input) {
             ? raw.model
             : (typeof raw.lora === 'string' ? raw.lora : ''),
         on: raw.on !== false,
-        mode,
-        keywords,
-        // The condition this row is described to the LLM by, in the user's own
-        // words. Empty — which is what every row stored before this existed
-        // normalises to — keeps the row out of the [[loras]] list entirely.
-        useWhen: typeof raw.useWhen === 'string' ? raw.useWhen : '',
         sm,
         sc,
         // Linked means "one strength drives both". Mismatched stored values say
@@ -251,6 +258,61 @@ export function normalizeLoraRule(input) {
         linked: raw.linked === undefined ? sm === sc : raw.linked !== false && sm === sc,
         triggers,
     };
+}
+
+/** Bring one stored style row up to the current shape. */
+export function normalizeStyleRule(input) {
+    return normalizeCommon(isPlainObject(input) ? input : {});
+}
+
+/** A new style row. */
+export function createStyleRule(overrides = {}) {
+    return normalizeStyleRule({ on: true, sm: 1, sc: 1, ...overrides });
+}
+
+/** Known base model ids only, de-duplicated, in BASE_MODELS order. */
+export function normalizeBases(value) {
+    const wanted = new Set((Array.isArray(value) ? value : []).map(v => String(v)));
+    return BASE_MODELS.filter(id => wanted.has(id));
+}
+
+/** Bring one stored trigger LoRA up to the current shape. */
+export function normalizeTriggerLora(input) {
+    const raw = isPlainObject(input) ? input : {};
+    return {
+        ...normalizeCommon(raw),
+        // Q26: an empty list is a real state, not a wildcard — a row with no
+        // base ticked never fires, and the panel marks it. Nothing is inferred
+        // here, because a guessed base loads a LoRA onto a checkpoint it was
+        // not trained for and quietly ruins every image.
+        bases: normalizeBases(raw.bases),
+        keywords: typeof raw.keywords === 'string' ? raw.keywords : splitLoraList(raw.keywords).join(', '),
+        // The condition this row is described to the LLM by, in the user's own
+        // words. Empty keeps it out of the [[loras]] list entirely.
+        useWhen: typeof raw.useWhen === 'string' ? raw.useWhen : '',
+    };
+}
+
+/** A new trigger LoRA. */
+export function createTriggerLora(overrides = {}) {
+    return normalizeTriggerLora({ on: true, sm: 1, sc: 1, bases: [], ...overrides });
+}
+
+/**
+ * A row as it travels in a composed stack or an image record, where style and
+ * trigger rows sit side by side and `origin` is the only thing that says how a
+ * row fires.
+ *
+ * `mode` is read as a fallback so that a stack recorded against an image before
+ * the split still opens, and still re-renders the way it was made.
+ */
+export function normalizeStackRow(input) {
+    const raw = isPlainObject(input) ? input : {};
+    const keywords = typeof raw.keywords === 'string' ? raw.keywords : splitLoraList(raw.keywords).join(', ');
+    const origin = raw.origin === 'trigger' || raw.origin === 'style'
+        ? raw.origin
+        : (raw.mode === 'keyword' || (raw.mode === undefined && keywords.trim() !== '') ? 'trigger' : 'style');
+    return { ...normalizeCommon(raw), origin, keywords };
 }
 
 // ── Modes ─────────────────────────────────────────────────
@@ -362,7 +424,7 @@ function normalizeConfig(input, index) {
     // An id dropped from the list, or hand-edited data, must not leave a value
     // the select cannot show.
     if (!BASE_MODEL_SET.has(config.baseModel)) config.baseModel = 'other';
-    config.loraRules = (Array.isArray(config.loraRules) ? config.loraRules : []).map(normalizeLoraRule);
+    config.loraRules = (Array.isArray(config.loraRules) ? config.loraRules : []).map(normalizeStyleRule);
     config.modes = normalizeModes(config.modes, dialect);
     return config;
 }
@@ -385,6 +447,82 @@ function isV2(raw) {
     return (typeof raw._version === 'number' && raw._version >= 2) || Array.isArray(raw.configs);
 }
 
+/** v3 data, including an export that dropped `_version` but kept `triggerLoras`. */
+function isV3(raw) {
+    return (typeof raw._version === 'number' && raw._version >= 3) || Array.isArray(raw.triggerLoras);
+}
+
+/**
+ * One v2 row, read the way v2 read it: `mode` explicit, or inferred from the
+ * presence of keywords for rows stored before `mode` existed. Only the
+ * migration needs this — after it, nothing has a mode.
+ */
+function readV2Rule(input) {
+    const raw = isPlainObject(input) ? input : {};
+    const keywords = typeof raw.keywords === 'string' ? raw.keywords : splitLoraList(raw.keywords).join(', ');
+    const mode = raw.mode === 'keyword' || raw.mode === 'always'
+        ? raw.mode
+        : (keywords.trim() ? 'keyword' : 'always');
+    return { ...raw, keywords, mode };
+}
+
+/**
+ * Q25: v2 kept both kinds of LoRA in each config's `loraRules`, told apart by
+ * a `mode` field. Every `keyword` row moves out to the universal list, because
+ * a dungeon LoRA is the same idea in every config; `always` rows stay put as
+ * style rows.
+ *
+ * Two configs can hold the same file with different keywords and strengths, so
+ * rows are merged by file: the union of the keywords and of the bases of the
+ * configs they came from, the first non-empty `useWhen`, and the strengths of
+ * the first row seen. Averaging two strengths would be a guess, and a guess
+ * here costs a generation to discover.
+ *
+ * A keyword row with no file chosen cannot be merged by file, so each one is
+ * carried across on its own rather than collapsed into a single empty row.
+ *
+ * @returns {{movedTriggers: number, mergedFiles: number}} for the caller to
+ *   report — a merge changes what the user set up, so it is not done silently.
+ */
+function migrateV2(raw) {
+    const moved = [];
+    const byModel = new Map();
+    let mergedFiles = 0;
+
+    for (const config of (Array.isArray(raw.configs) ? raw.configs : [])) {
+        if (!isPlainObject(config)) continue;
+        // Q26 again: the row must arrive with a base, or it would arrive dead.
+        // A config from before `baseModel` existed answers 'other', which is
+        // exactly the config the row still works for.
+        const base = BASE_MODEL_SET.has(config.baseModel) ? config.baseModel : 'other';
+        const kept = [];
+
+        for (const input of (Array.isArray(config.loraRules) ? config.loraRules : [])) {
+            const rule = readV2Rule(input);
+            if (rule.mode !== 'keyword') {
+                kept.push(normalizeStyleRule(rule));
+                continue;
+            }
+            const existing = rule.model ? byModel.get(rule.model) : null;
+            if (existing) {
+                existing.keywords = joinUnique(splitLoraList(existing.keywords), splitLoraList(rule.keywords));
+                existing.triggers = joinUnique(splitLoraList(existing.triggers), splitLoraList(rule.triggers));
+                if (!existing.useWhen.trim() && typeof rule.useWhen === 'string') existing.useWhen = rule.useWhen;
+                existing.bases = normalizeBases([...existing.bases, base]);
+                mergedFiles++;
+                continue;
+            }
+            const row = normalizeTriggerLora({ ...rule, bases: [base] });
+            if (rule.model) byModel.set(rule.model, row);
+            moved.push(row);
+        }
+        config.loraRules = kept;
+    }
+
+    raw.triggerLoras = [...(Array.isArray(raw.triggerLoras) ? raw.triggerLoras : []), ...moved];
+    return { movedTriggers: moved.length, mergedFiles };
+}
+
 /**
  * Q12: build one config named `Default` from the flat v1 per-config values,
  * point `activeConfigId` at it, delete the consumed flat keys. Runs before the
@@ -405,17 +543,24 @@ function migrateV1(raw) {
 }
 
 /**
- * Turn whatever is stored (nothing, v1 or v2) into valid v2 settings.
- * Never mutates its input. `migrated` is true when v1 data was converted.
+ * Turn whatever is stored (nothing, v1, v2 or v3) into valid v3 settings.
+ * Never mutates its input.
+ *
+ * `migrated` is true when v1 data was converted into named configs.
+ * `splitLoras` is the v2 → v3 report, or null when there was nothing to split.
  */
 export function normalizeSettings(input) {
     const hasData = isPlainObject(input) && Object.keys(input).length > 0;
     const raw = hasData ? clone(input) : {};
     let migrated = false;
+    let splitLoras = null;
 
-    if (hasData && !isV2(raw)) {
-        migrateV1(raw);
-        migrated = true;
+    if (hasData && !isV3(raw)) {
+        if (!isV2(raw)) {
+            migrateV1(raw);
+            migrated = true;
+        }
+        splitLoras = migrateV2(raw);
     }
 
     // Universal defaults for missing keys.
@@ -430,6 +575,8 @@ export function normalizeSettings(input) {
         .filter(isPlainObject)
         .map(t => ({ ...t, id: typeof t.id === 'string' && t.id ? t.id : makeId('tpl') }));
     if (!isPlainObject(raw.characterTags)) raw.characterTags = {};
+    raw.triggerLoras = (Array.isArray(raw.triggerLoras) ? raw.triggerLoras : [])
+        .filter(isPlainObject).map(normalizeTriggerLora);
 
     const configs = Array.isArray(raw.configs) ? raw.configs.filter(isPlainObject) : [];
     raw.configs = configs.map(normalizeConfig);
@@ -446,7 +593,7 @@ export function normalizeSettings(input) {
     ).links;
 
     raw._version = SETTINGS_VERSION;
-    return { settings: raw, migrated };
+    return { settings: raw, migrated, splitLoras };
 }
 
 // ── Access ────────────────────────────────────────────────

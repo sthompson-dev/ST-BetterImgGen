@@ -4,12 +4,13 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 
 ## Features
 
-- **Named Configurations** — Keep a full setup per image model (workflow, model, sampler, LoRA stack, prompt format, modes) and switch between them; edits are saved or reverted explicitly
+- **Named Configurations** — Keep a full setup per image model (workflow, model, base model, sampler, style LoRAs, prompt format, modes) and switch between them; edits are saved or reverted explicitly
 - **Card Links** — Point a character card at a config and its chats generate with that config, without ever switching the one you are editing
 - **Prompt Formats** — Each config asks the LLM for Danbooru tags or natural-language prompts
 - **Modes and Templates** — Each config has its own modes (Current Scene, Custom, No Context, Portraits, plus your own); a shared template library to start them from
-- **LoRA Stack** — An ordered stack of LoRAs per config, each switched on or off with its own strength; style LoRAs stay always on while scene LoRAs fire on prompt keywords, and their trigger words are added to the prompt for you. Add LoRAs from a searchable list of what the server has, and pick trigger words from the tag frequencies read out of the LoRA file itself
-- **LoRA Themes** — Describe a triggered LoRA with **Use when** and the LLM is told about it through `[[loras]]` before it writes the prompt, so it aims at that row's keyword deliberately instead of hitting it by chance
+- **Style LoRAs** — An ordered stack per config, each switched on or off with its own strength, all of them applying to every image that config makes. Add LoRAs from a searchable list of what the server has, and pick their activation tags from the tag frequencies read out of the LoRA file itself
+- **Trigger LoRAs** — One universal list of content LoRAs shared by every config: each waits for one of its keywords to appear in the prompt, and fires only for configs whose **base model** it is ticked for. Set it up once instead of once per config
+- **LoRA Themes** — Describe a trigger LoRA with **Use when** and the LLM is told about it through `[[loras]]` before it writes the prompt, so it aims at that keyword deliberately instead of hitting it by chance
 - **Image Workbench** — an advanced edit screen on every generated image: the image and its attempts beside the prompt, the seed and the LoRA stack. Tweak, regenerate and compare, with the seed locked so a difference is your edit and not new noise; attempts are held in the screen until you accept one, and the stack you arrive at can be saved back over that of the config the image was made under
 - **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
@@ -112,21 +113,51 @@ The image and every attempt you make sit beside the prompt, the seed and the LoR
 
 - Switch LoRAs on and off, drag their strengths, add or remove rows, then **Regenerate** (or `Ctrl+Enter`)
 - The seed is **locked** by default, so a change in the result is your edit rather than fresh noise
-- Trigger words are re-derived from the active rows on every attempt, so swapping a LoRA never leaves the
-  previous one's triggers behind in the prompt
+- Activation tags are re-derived from the active rows on every attempt, so swapping a LoRA never leaves the
+  previous one's tags behind in the prompt
 - Attempts are held in the screen — nothing reaches the chat, or SillyTavern's image store, until **Accept**
-- **Save stack to config** writes the stack you ended up with over that of the config the image was made
-  under — named on the button, since a re-render follows the image rather than the chat
+- **Save style LoRAs to config** writes the config's own rows back over that config's — named on the
+  button, since a re-render follows the image rather than the chat. The trigger LoRAs in the stack are
+  universal and are left alone: what you change on them applies to this image only
 
 Images generated before this version carry no stack, so the workbench falls back to the active config's and
 says so.
 
+### Style LoRAs and Trigger LoRAs
+
+LoRAs live in two places, and where one lives is what decides how it fires.
+
+| | Style LoRAs | Trigger LoRAs |
+|---|---|---|
+| Where | Per config, under 🎨 Style LoRAs | Universal, under ⚡ Trigger LoRAs |
+| Fires | On every image that config makes | When one of its keywords is in the prompt |
+| Scoped by | The config it belongs to | The **base models** it is ticked for |
+| Saved | With the config, on Save | Immediately, like the other universal panels |
+
+A style LoRA is the config's look. A trigger LoRA is content — a dungeon, an action, a costume — and it is
+the same idea whatever checkpoint you are on, so it is set up once and every config can use it.
+
+**Base models.** A LoRA only loads correctly on the architecture it was trained for, so each trigger LoRA
+carries the list of base models it is for, and a config only sees the ones ticked for its own base model
+(set under ⚙ Generation). A row with **no base ticked never fires at all** — it is marked *no base · never
+fires* in red rather than silently doing nothing. Have the same concept as two files, one per base? Add
+both as rows with the same keywords: both load for the configs they cover, and the LLM is still told about
+the theme once.
+
+**Order.** For one image the stack is the config's style LoRAs, in panel order, followed by the trigger
+LoRAs that fired, in theirs. Activation tags are prepended to the prompt in the same order.
+
+**Upgrading.** Existing keyword rows are moved out of your configs into the universal list on first load.
+The same LoRA file set up in two configs becomes one row: the union of its keywords and of the base models
+of the configs it came from, the first condition written, and the first row's strengths. You are told how
+many moved and how many merged — check their base models afterwards.
+
 ### Telling the LLM which LoRA themes exist
 
-A keyword-triggered LoRA only applies when its keyword turns up in the prompt, which until now was left to
-chance: the LLM wrote the prompt knowing nothing about your stack. Fill in **Use when** on a triggered row
-to describe the row's theme, and put `[[loras]]` in a mode's instruction to have the LLM told about it
-before it writes.
+A trigger LoRA only applies when its keyword turns up in the prompt, which until now was left to chance:
+the LLM wrote the prompt knowing nothing about your LoRAs. Fill in **Use when** on a trigger LoRA to
+describe its theme, and put `[[loras]]` in a mode's instruction to have the LLM told about it before it
+writes.
 
 ```
 Use the list below to target specific themes. If the scene matches one, include
@@ -143,14 +174,18 @@ theme park, fairground - the scene is set in a theme park or fairground
 
 - The label is the row's **Trigger keywords** verbatim, so the keyword the LLM is told to write is the one
   the matcher listens for — the two cannot drift apart and leave the LoRA silently never loading
-- Only **triggered** rows that are switched on are listed; an always-on row applies whatever the prompt says
+- Only trigger LoRAs that are switched on **and ticked for this config's base model** are listed; a style
+  LoRA applies whatever the prompt says, so listing one would only invite the model to force its theme in
+- Two files for one idea — a dungeon LoRA for Illustrious and another for Pony — share a keyword and are
+  listed as a single line, so the LLM is never told the same word twice
 - Leaving **Use when** empty keeps a row off the list, so nothing changes until you fill one in
 - A row with a condition but no keywords is marked **needs a keyword** and left out: there is nothing to
   name it by
 - Only modes containing `[[loras]]` send the list, so the stock modes are untouched until you add it
 - With no row described, the placeholder takes its whole paragraph with it, rather than leaving the sentence
   that introduces the list pointing at nothing
-- The LoRA Stack panel previews the exact list and names the modes that receive it
+- The **Modes** panel previews the exact list for this config's base model and names the modes that
+  receive it
 
 Expect triggered rows to fire considerably more often afterwards — the model is now aiming at your keywords
 rather than hitting them by accident. If a LoRA turns up where you do not want it, narrow its **Use when**
@@ -179,10 +214,10 @@ Files are structured for direct use in SillyTavern's third-party extension syste
 better-img-gen/
 ├── manifest.json                — Extension manifest
 ├── index.js                     — Main extension logic and UI
-├── settings-model.js            — Settings shape, configs, v1 migration
+├── settings-model.js            — Settings shape, configs, style/trigger rows, migrations
 ├── config-draft.js              — Settings modal draft and config actions
 ├── prompt-pipeline.js           — Prompt replacement passes
-├── lora-stack.js                — LoRA selection, trigger words, LoRA Loader state
+├── lora-stack.js                — Stack composition, base gating, LoRA Loader state
 ├── image-workbench.js           — Per-image record, attempt session, config diffing
 ├── config-links.js              — Character card → config links, pruning, row ordering
 ├── tests/                       — node --test tests/<file>.test.js

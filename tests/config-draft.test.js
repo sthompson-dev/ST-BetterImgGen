@@ -166,15 +166,24 @@ test('Q21: a stored value missing from a known server list stays selectable and 
 test('Q21: missingServerValues reports only against non-empty lists', () => {
     const config = {
         model: 'old.safetensors', vae: '', sampler: 'euler', scheduler: 'karras',
+        baseModel: 'illustrious',
         loraRules: [{ model: 'here.safetensors' }, { model: 'gone.safetensors' }],
     };
     const caches = {
         cachedModels: ['new.safetensors'], cachedVAEs: [], cachedSamplers: ['euler'],
         cachedSchedulers: [], cachedLoRAs: ['here.safetensors'],
+        triggerLoras: [
+            // Universal, but it renders through this config, so a file that is
+            // not on the server is this config's problem too.
+            { model: 'alsogone.safetensors', bases: ['illustrious'] },
+            // For another base: it cannot load here, so it is not reported here.
+            { model: 'elsewhere.safetensors', bases: ['pony'] },
+        ],
     };
     assert.deepEqual(missingServerValues(config, caches), [
         { label: 'Model', value: 'old.safetensors' },
-        { label: 'LoRA gone', value: 'gone.safetensors' },
+        { label: 'Style LoRA gone', value: 'gone.safetensors' },
+        { label: 'Trigger LoRA alsogone', value: 'alsogone.safetensors' },
     ]);
 });
 

@@ -19,26 +19,41 @@
 // re-derives the trigger words on every attempt.
 // ============================================================
 
-import { normalizeLoraRule } from './settings-model.js';
+import { normalizeStackRow } from './settings-model.js';
 import { selectActiveLoras } from './lora-stack.js';
 
 /** Bumped when the recorded shape changes in a way older readers cannot take. */
 export const RECORD_VERSION = 1;
 
-/** The fields of a LoRA row worth storing against an image. */
+/**
+ * The fields of a LoRA row worth storing against an image.
+ *
+ * `origin` comes along because it is what says how a row applies once the
+ * stack is away from the panels that produced it: a style row always applies,
+ * a trigger row waits for its keyword. It is also what lets "Save stack to
+ * config" tell apart the rows it owns from the universal ones it must not
+ * touch (Q28). The base models are deliberately left behind — gating happened
+ * when the stack was composed, and re-deciding it later would silently drop a
+ * row from an image the user is trying to reproduce.
+ */
 function trimRule(rule) {
-    const r = normalizeLoraRule(rule);
+    const r = normalizeStackRow(rule);
     return {
         id: r.id,
         model: r.model,
         on: r.on,
-        mode: r.mode,
+        origin: r.origin,
         keywords: r.keywords,
         sm: r.sm,
         sc: r.sc,
         linked: r.linked,
         triggers: r.triggers,
     };
+}
+
+/** The rows of a stack that belong to the config: the ones Save writes back. */
+export function styleRowsOf(stack) {
+    return (Array.isArray(stack) ? stack : []).map(trimRule).filter(r => r.origin === 'style');
 }
 
 /**
@@ -111,7 +126,7 @@ export function readImageRecord(attachment, fallback = {}) {
 /** The comparable part of a row: its id names it, the rest is what it does. */
 function ruleSignature(rule) {
     const r = trimRule(rule);
-    return JSON.stringify([r.model, r.on, r.mode, r.keywords, r.sm, r.sc, r.linked, r.triggers]);
+    return JSON.stringify([r.model, r.on, r.origin, r.keywords, r.sm, r.sc, r.linked, r.triggers]);
 }
 
 /**
@@ -123,7 +138,9 @@ function ruleSignature(rule) {
 export function changedRuleIds(stack, savedRules) {
     const saved = new Map((Array.isArray(savedRules) ? savedRules : []).map(r => [r.id, r]));
     const out = new Set();
-    for (const rule of (Array.isArray(stack) ? stack : [])) {
+    // Trigger rows are universal: they are not in the config and never will
+    // be, so comparing them against it would mark every one of them changed.
+    for (const rule of styleRowsOf(stack)) {
         const match = saved.get(rule?.id);
         if (!match || ruleSignature(match) !== ruleSignature(rule)) out.add(rule.id);
     }
@@ -132,18 +149,19 @@ export function changedRuleIds(stack, savedRules) {
 
 /** Rows the config has that this stack has dropped. */
 export function removedFromConfig(stack, savedRules) {
-    const here = new Set((Array.isArray(stack) ? stack : []).map(r => r?.id));
+    const here = new Set(styleRowsOf(stack).map(r => r?.id));
     return (Array.isArray(savedRules) ? savedRules : []).filter(r => !here.has(r?.id));
 }
 
 /**
- * Does the stack on screen differ from the saved config at all — in content,
+ * Do the stack's style rows differ from the saved config at all — in content,
  * in membership or in order? Order counts: the stack is chained in array
  * order, so two stacks with the same rows in a different order are two
- * different stacks.
+ * different stacks. Trigger rows are left out: they are not the config's to
+ * differ from (Q28).
  */
 export function stackDiffers(stack, savedRules) {
-    const a = (Array.isArray(stack) ? stack : []).map(r => r.id + ruleSignature(r));
+    const a = styleRowsOf(stack).map(r => r.id + ruleSignature(r));
     const b = (Array.isArray(savedRules) ? savedRules : []).map(r => r.id + ruleSignature(r));
     return JSON.stringify(a) !== JSON.stringify(b);
 }

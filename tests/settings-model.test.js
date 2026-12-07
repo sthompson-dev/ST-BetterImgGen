@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     normalizeSettings, createSettingsView, getActiveConfig, createConfig,
+    createStyleRule, createTriggerLora, normalizeStackRow, normalizeBases,
     PER_CONFIG_KEYS, FIXED_MODES, SETTINGS_VERSION, BASE_MODELS,
 } from '../settings-model.js';
 
@@ -69,18 +70,22 @@ test('v1 migration moves every per-config value into one "Default" tags config',
     }
 });
 
-test('v1 LoRA rules become stack rows, keeping their LoRA and strength', () => {
+test('a v1 LoRA rule with keywords lands in the universal trigger list', () => {
     const { settings } = normalizeSettings(v1Fixture());
-    const [rule] = settings.configs[0].loraRules;
+    // v1 had one kind of row. One with keywords is a triggered row, so it goes
+    // all the way through v1 → v2 → v3 and out of the config entirely.
+    assert.deepEqual(settings.configs[0].loraRules, [], 'nothing triggered is left in the config');
+    const [row] = settings.triggerLoras;
 
-    assert.equal(rule.model, 'sword.safetensors', 'v1 `lora` becomes `model`');
-    assert.equal(rule.sm, 0.8, 'v1 `strength` drives strength_model');
-    assert.equal(rule.sc, 0.8, 'and strength_clip');
-    assert.equal(rule.linked, true, 'equal strengths come through linked');
-    assert.equal(rule.mode, 'keyword', 'a row with keywords is a triggered row');
-    assert.equal(rule.keywords, 'sword');
-    assert.equal(rule.on, true, 'migrated rows arrive switched on');
-    assert.match(rule.id, /^lora_/);
+    assert.equal(row.model, 'sword.safetensors', 'v1 `lora` becomes `model`');
+    assert.equal(row.sm, 0.8, 'v1 `strength` drives strength_model');
+    assert.equal(row.sc, 0.8, 'and strength_clip');
+    assert.equal(row.linked, true, 'equal strengths come through linked');
+    assert.equal(row.keywords, 'sword');
+    assert.deepEqual(row.bases, ['other'], 'a config from before base models answers "other"');
+    assert.equal(row.on, true, 'migrated rows arrive switched on');
+    assert.equal('mode' in row, false, 'where it lives is what decides how it fires');
+    assert.match(row.id, /^lora_/);
 });
 
 test('v1 migration deletes the consumed flat keys and the ghost generationModes', () => {
@@ -203,8 +208,8 @@ test('the settings view routes per-config keys to the active config', () => {
     assert.equal('steps' in settings, false, 'and not at the top level');
     assert.equal(settings.comfyuiUrl, 'http://other:8188');
 
-    view.loraRules.push({ keywords: 'axe', lora: 'axe.safetensors' });
-    assert.equal(settings.configs[0].loraRules.length, 2, 'in-place array edits reach the config');
+    view.loraRules.push(createStyleRule({ model: 'axe.safetensors' }));
+    assert.equal(settings.configs[0].loraRules.length, 1, 'in-place array edits reach the config');
 
     settings.activeConfigId = second.id;
     assert.equal(view.model, 'flux1-dev.safetensors', 'switching configs switches what the view reads');
@@ -313,4 +318,123 @@ test('a base model that is not in the enum falls back to "other"', () => {
 test('v1 data, which predates the key, migrates to no base model picked', () => {
     const { settings } = normalizeSettings(v1Fixture());
     assert.equal(settings.configs[0].baseModel, 'other');
+});
+
+// ── Q25: splitting v2 LoRA rows into style and trigger ────
+
+/** A v2 store with the same LoRA used as a trigger in two configs. */
+function v2Fixture() {
+    return {
+        _version: 2,
+        activeConfigId: 'c1',
+        comfyuiUrl: 'http://127.0.0.1:8188',
+        configs: [
+            {
+                id: 'c1', name: 'Illustrious', dialect: 'tags', baseModel: 'illustrious',
+                loraRules: [
+                    { id: 'r1', model: 'style.safetensors', mode: 'always', sm: 0.5, sc: 0.5, triggers: 'film grain' },
+                    {
+                        id: 'r2', model: 'dungeon.safetensors', mode: 'keyword', keywords: 'dungeon, crypt',
+                        useWhen: 'the location is underground', sm: 0.8, sc: 0.8, triggers: 'd0ng30n',
+                    },
+                ],
+            },
+            {
+                id: 'c2', name: 'Pony', dialect: 'tags', baseModel: 'pony',
+                loraRules: [
+                    {
+                        id: 'r3', model: 'dungeon.safetensors', mode: 'keyword', keywords: 'dungeon, cellar',
+                        useWhen: 'a cellar', sm: 0.3, sc: 0.1, triggers: 'torchlight',
+                    },
+                    { id: 'r4', model: 'park.safetensors', mode: 'keyword', keywords: 'theme park', sm: 0.7, sc: 0.7 },
+                ],
+            },
+        ],
+    };
+}
+
+test('Q25: triggered rows move out of every config, always rows stay put', () => {
+    const { settings, splitLoras } = normalizeSettings(v2Fixture());
+
+    assert.deepEqual(settings.configs[0].loraRules.map(r => r.model), ['style.safetensors']);
+    assert.deepEqual(settings.configs[1].loraRules, [], 'a config of nothing but triggers keeps none');
+    assert.deepEqual(settings.triggerLoras.map(r => r.model), ['dungeon.safetensors', 'park.safetensors']);
+    assert.deepEqual(splitLoras, { movedTriggers: 2, mergedFiles: 1 },
+        'the report is what the user is told; a silent merge would be a surprise');
+    assert.equal(settings._version, SETTINGS_VERSION);
+});
+
+test('Q25: one file used by two configs merges into one row', () => {
+    const { settings } = normalizeSettings(v2Fixture());
+    const [dungeon] = settings.triggerLoras;
+
+    assert.deepEqual(dungeon.bases, ['pony', 'illustrious'],
+        'it keeps working for both configs, in enum order');
+    assert.equal(dungeon.keywords, 'dungeon, crypt, cellar', 'the union, first spelling kept, no duplicates');
+    assert.equal(dungeon.triggers, 'd0ng30n, torchlight', 'activation tags merge the same way');
+    assert.equal(dungeon.useWhen, 'the location is underground', 'the first non-empty condition wins');
+    assert.equal(dungeon.sm, 0.8, 'the first row\u2019s strengths win rather than an averaged guess');
+    assert.equal(dungeon.sc, 0.8);
+});
+
+test('Q25: a second file keeps its own row, with only its own config\u2019s base', () => {
+    const { settings } = normalizeSettings(v2Fixture());
+    const park = settings.triggerLoras.find(r => r.model === 'park.safetensors');
+    assert.deepEqual(park.bases, ['pony']);
+    assert.equal(park.useWhen, '', 'nothing is invented for a row that had no condition');
+});
+
+test('Q25: no row arrives dead — a config with no base model answers "other"', () => {
+    const v2 = v2Fixture();
+    delete v2.configs[0].baseModel;
+    v2.configs[1].baseModel = 'not-a-real-base';
+    const { settings } = normalizeSettings(v2);
+    assert.deepEqual(settings.triggerLoras[0].bases, ['other'],
+        'both configs fall back to "other", and the merged row covers them');
+});
+
+test('Q25: triggered rows with no file chosen are carried across, not merged together', () => {
+    const v2 = v2Fixture();
+    v2.configs[0].loraRules = [
+        { model: '', mode: 'keyword', keywords: 'dungeon' },
+        { model: '', mode: 'keyword', keywords: 'castle' },
+    ];
+    v2.configs[1].loraRules = [];
+    const { settings } = normalizeSettings(v2);
+    assert.deepEqual(settings.triggerLoras.map(r => r.keywords), ['dungeon', 'castle'],
+        'merging by file would collapse two half-made rows into one');
+});
+
+test('v3 data is left alone: no second migration, no duplicated rows', () => {
+    const once = normalizeSettings(v2Fixture()).settings;
+    const twice = normalizeSettings(once);
+
+    assert.equal(twice.splitLoras, null, 'nothing left to split');
+    assert.deepEqual(twice.settings.triggerLoras.map(r => r.model), once.triggerLoras.map(r => r.model));
+    assert.deepEqual(twice.settings.configs[0].loraRules.map(r => r.model), ['style.safetensors']);
+});
+
+test('an export that lost _version is still recognised as v3 by its triggerLoras', () => {
+    const { settings } = normalizeSettings(v2Fixture());
+    const exported = { ...settings };
+    delete exported._version;
+    const again = normalizeSettings(exported);
+    assert.equal(again.splitLoras, null);
+    assert.equal(again.settings.triggerLoras.length, 2);
+});
+
+test('a trigger LoRA keeps only base model ids the enum knows, in enum order', () => {
+    assert.deepEqual(normalizeBases(['pony', 'nonsense', 'sd15', 'pony']), ['sd15', 'pony']);
+    assert.deepEqual(normalizeBases('pony'), [], 'a string is not a list of bases');
+    assert.deepEqual(createTriggerLora({ model: 'a.safetensors' }).bases, [],
+        'Q26: a new row starts with none, and the panel marks it');
+});
+
+test('a stack row works out how it fires from origin, or from a recorded mode', () => {
+    assert.equal(normalizeStackRow({ origin: 'trigger', keywords: '' }).origin, 'trigger');
+    assert.equal(normalizeStackRow({ origin: 'style', keywords: 'dungeon' }).origin, 'style');
+    assert.equal(normalizeStackRow({ mode: 'keyword' }).origin, 'trigger', 'an older recorded row');
+    assert.equal(normalizeStackRow({ mode: 'always', keywords: 'x' }).origin, 'style');
+    assert.equal(normalizeStackRow({ keywords: 'dungeon' }).origin, 'trigger', 'no mode, but keywords');
+    assert.equal(normalizeStackRow({}).origin, 'style');
 });

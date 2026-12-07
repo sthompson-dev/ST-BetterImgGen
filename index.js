@@ -8,7 +8,8 @@ import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
 import {
     normalizeSettings, createSettingsView, getActiveConfig, makeId,
-    createLoraRule, splitLoraList, LORA_STRENGTH_MIN, LORA_STRENGTH_MAX, BASE_MODELS,
+    createStyleRule, createTriggerLora, splitLoraList,
+    LORA_STRENGTH_MIN, LORA_STRENGTH_MAX, BASE_MODELS,
 } from './settings-model.js';
 import {
     createDraft, dirtyPanels, isDirty, validateDraft, commitDraft,
@@ -17,13 +18,14 @@ import {
 } from './config-draft.js';
 import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt } from './prompt-pipeline.js';
 import {
-    selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack,
+    selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack, composeStack,
     pendingLoraTriggers, loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
-    buildLoraGuidance, loraGuidanceLines, guidedLoraRows, unnameableLoraRows,
+    isTriggerRow, eligibleTriggerLoras, deadTriggerLoras,
+    buildLoraGuidance, loraGuidanceLines, guidedTriggerLoras, unnameableTriggerLoras,
 } from './lora-stack.js';
 import {
     buildImageRecord, readImageRecord, changedRuleIds, removedFromConfig, stackDiffers,
-    stackSummary, nextSeed, createSession, addAttempt, currentAttempt, selectAttempt,
+    stackSummary, styleRowsOf, nextSeed, createSession, addAttempt, currentAttempt, selectAttempt,
 } from './image-workbench.js';
 import {
     resolveLinkedConfigId, setConfigLink, clearConfigLink, normalizeConfigLinks,
@@ -160,7 +162,20 @@ function persistSettings() {
  * localStorage, since migration is one-way.
  */
 function installSettings(input) {
-    const { settings, migrated } = normalizeSettings(input);
+    const { settings, migrated, splitLoras } = normalizeSettings(input);
+    // Q25: moving a keyword row out of a config, and merging two configs' rows
+    // into one, changes what the user set up. Said out loud, once, rather than
+    // left for them to find.
+    if (splitLoras?.movedTriggers) {
+        const { movedTriggers, mergedFiles } = splitLoras;
+        const message = `${movedTriggers} triggered LoRA${movedTriggers === 1 ? '' : 's'} moved out of your `
+            + `configs into the universal Trigger LoRAs list`
+            + (mergedFiles ? `, merging ${mergedFiles} duplicate row${mergedFiles === 1 ? '' : 's'} of the same file` : '')
+            + '. Check their base models under ⚡ Trigger LoRAs.';
+        console.log(`[BetterImgGen] ${message}`);
+        // toastr is not loaded when this runs at module scope on a cold start.
+        setTimeout(() => globalThis.toastr?.info(message, 'LoRA settings updated', { timeOut: 12000 }), 0);
+    }
     if (migrated) {
         try {
             if (localStorage.getItem(LOCALSTORAGE_V1_BACKUP_KEY) === null) {
@@ -775,10 +790,25 @@ function findMatchingBrace(str, startPos) {
 // ── LoRA stack (Epic 5) ─────────────────────────────────
 //
 // The stack itself lives in lora-stack.js so it can be tested without
-// SillyTavern. Only the settings lookup belongs here.
+// SillyTavern. Only the settings lookups belong here.
 
-function getLoraRules() {
+/** The active config's own style LoRAs — on for every image it makes. */
+function getStyleRules() {
     return getSettings().loraRules || [];
+}
+
+/** The universal trigger LoRAs, shared by every config. */
+function getTriggerLoras() {
+    return getStoredSettings().triggerLoras || [];
+}
+
+/**
+ * The stack a config would use right now: its style rows, then the trigger
+ * rows its base model allows. `s` may be a view over a card's linked config,
+ * so the base model comes from it rather than from whatever is active.
+ */
+function stackFor(s) {
+    return composeStack(s.loraRules || [], getTriggerLoras(), s.baseModel);
 }
 
 // ── Character Tag System (Epic 6) ────────────────────────
@@ -1455,7 +1485,7 @@ function buildMediaAttachment(result) {
         height: result.height,
         seed: result.seed,
         // What the workbench needs to reopen this image with the settings that
-        // made it: the prompt *before* trigger words, and the stack as it was.
+        // made it: the prompt *before* activation tags, and the stack as it was.
         // `title` above is the post-trigger prompt, which is what the host and
         // the user see, but editing it would strand the old triggers.
         bimgRecord: buildImageRecord({
@@ -1529,13 +1559,13 @@ async function postImageToChat(result) {
  * @returns {Promise<{url: string, blob: Blob, stored: boolean, prompt: string, basePrompt: string, rules: object[], seed: number, negative: string, width: number, height: number}>}
  */
 async function renderPromptToImage(sdPrompt, s, options = {}) {
-    // Decide the LoRA stack for this prompt, then add its trigger words. Both
+    // Decide the LoRA stack for this prompt, then add its activation tags. Both
     // read the prompt as the LLM wrote it: matching must not see the triggers
     // we are about to prepend, or one row's trigger could fire another row.
     // Both come from `s`, not from the ambient active config: `s` may be a
     // view over a card's linked config, or over the config recorded on the
     // image being re-rendered.
-    const rules = Array.isArray(options.loraRules) ? options.loraRules : (s.loraRules || []);
+    const rules = Array.isArray(options.loraRules) ? options.loraRules : stackFor(s);
     const activeLoras = selectActiveLoras(rules, sdPrompt);
     const loraPrompt = applyLoraTriggers(sdPrompt, activeLoras);
     if (activeLoras.length) console.log('[BetterImgGen] LoRA stack:', describeLoraStack(activeLoras));
@@ -1638,7 +1668,7 @@ async function onImageSwiped({ message, element, direction }) {
     // A re-render follows the image, not the chat: the card's link may have
     // changed since, and the image may predate the link entirely.
     const previous = media[index] || {};
-    const record = readImageRecord(previous, { rules: getLoraRules() });
+    const record = readImageRecord(previous, { rules: stackFor(getSettings()) });
     const s = settingsFor(record.configId);
     if (!s.comfyuiUrl) {
         toastr.error('Please configure the ComfyUI URL in settings first.');
@@ -1724,7 +1754,7 @@ function openImageWorkbench(messageId) {
     const index = typeof message.extra.media_index === 'number' ? message.extra.media_index : 0;
     const attachment = media[index] || media[0];
 
-    const state = readImageRecord(attachment, { rules: getLoraRules(), seed: getSettings().seed });
+    const state = readImageRecord(attachment, { rules: stackFor(getSettings()), seed: getSettings().seed });
 
     const session = createSession({
         basePrompt: state.basePrompt,
@@ -1850,7 +1880,7 @@ function workbenchHtml() {
             </div>
             <div class="better-img-gen-wb-footer">
                 <span class="better-img-gen-wb-dirty" id="bimg-wb-dirty"></span>
-                <button class="better-img-gen-btn better-img-gen-btn-small" id="bimg-wb-save-stack">Save stack to config…</button>
+                <button class="better-img-gen-btn better-img-gen-btn-small" id="bimg-wb-save-stack">Save style LoRAs to config…</button>
                 <span class="better-img-gen-wb-spacer"></span>
                 <button class="better-img-gen-btn" id="bimg-wb-cancel">Cancel</button>
                 <button class="better-img-gen-btn better-img-gen-btn-primary" id="bimg-wb-regen">↻ Regenerate</button>
@@ -1862,7 +1892,7 @@ function workbenchHtml() {
 
 /** One compact row of the workbench's stack. */
 function workbenchRow(rule, i, len, prompt, changed) {
-    const kw = rule.mode === 'keyword';
+    const kw = isTriggerRow(rule);
     const firing = selectActiveLoras([rule], prompt).length > 0;
     const badge = !kw
         ? '<span class="better-img-gen-wb-badge">always</span>'
@@ -1893,11 +1923,10 @@ function workbenchRow(rule, i, len, prompt, changed) {
             </div>
             <div class="better-img-gen-wb-row-body">
                 <div class="better-img-gen-field">
-                    <label>When to apply</label>
-                    <div class="better-img-gen-seg">
-                        <button class="better-img-gen-seg-btn${kw ? '' : ' on'}" data-wb-act="mode" data-mode="always">Always</button>
-                        <button class="better-img-gen-seg-btn${kw ? ' on' : ''}" data-wb-act="mode" data-mode="keyword">Triggered</button>
-                    </div>
+                    <label>Where this row comes from</label>
+                    <div class="better-img-gen-field-hint">${kw
+                        ? 'A universal trigger LoRA. Changes here apply to this image only — to keep them, edit it under ⚡ Trigger LoRAs.'
+                        : 'A style LoRA of this image’s config. The Save button below writes this row back.'}</div>
                 </div>
                 <div class="better-img-gen-field"${kw ? '' : ' hidden'}>
                     <label>Trigger keywords</label>
@@ -1914,7 +1943,7 @@ function workbenchRow(rule, i, len, prompt, changed) {
                            min="${LORA_STRENGTH_MIN}" max="${LORA_STRENGTH_MAX}" step="0.05" value="${loraClipStrength(rule)}">
                 </div>
                 <div class="better-img-gen-field">
-                    <label>Trigger words added to the prompt</label>
+                    <label>Activation tags</label>
                     <div class="better-img-gen-wb-tags">
                         ${chips}
                         <button class="better-img-gen-btn better-img-gen-btn-small" data-wb-act="pick">Pick from file…</button>
@@ -2000,7 +2029,7 @@ function renderWorkbench() {
     if (!workbench.recorded) {
         notice.textContent = 'This image was generated before LoRA stacks were recorded, so there is nothing '
             + 'to restore. The active config’s current stack is shown instead, and the prompt above still '
-            + 'has its original trigger words in it — regenerating may not reproduce the image.';
+            + 'has its original activation tags in it — regenerating may not reproduce the image.';
     }
 
     document.getElementById('bimg-wb-regen').disabled = workbench.busy;
@@ -2036,8 +2065,8 @@ function refreshWorkbenchState() {
     document.getElementById('bimg-wb-derived').innerHTML =
         `<b>Sent to ComfyUI:</b> ${escapeHtml(finalPrompt.replace(/\s+/g, ' ').trim().slice(0, 220))}`
         + `<div class="better-img-gen-field-hint">${added.length
-            ? `${added.length} trigger word${added.length === 1 ? '' : 's'} prepended by the active rows.`
-            : 'No trigger words to add from the active rows.'
+            ? `${added.length} activation tag${added.length === 1 ? '' : 's'} prepended by the active rows.`
+            : 'No activation tags to add from the active rows.'
         } Style prefix and negative prompt come from the config.</div>`;
 
     const summary = stackSummary(draft.stack, draft.basePrompt);
@@ -2053,7 +2082,7 @@ function refreshWorkbenchState() {
         row.querySelector('.better-img-gen-wb-readout').textContent = loraStrengthLabel(rule);
 
         const badge = row.querySelector('.better-img-gen-wb-badge');
-        const kw = rule.mode === 'keyword';
+        const kw = isTriggerRow(rule);
         const firing = selectActiveLoras([rule], draft.basePrompt).length > 0;
         badge.textContent = !kw ? 'always' : (firing ? 'firing' : 'triggered');
         badge.classList.toggle('triggered', kw && !firing);
@@ -2064,12 +2093,12 @@ function refreshWorkbenchState() {
     const differs = stackDiffers(draft.stack, saved);
     dirty.classList.toggle('clean', !differs);
     dirty.textContent = differs
-        ? `● stack differs from "${config?.name || 'the config'}"`
-        : `Stack matches "${config?.name || 'the config'}"`;
+        ? `● style LoRAs differ from "${config?.name || 'the config'}"`
+        : `Style LoRAs match "${config?.name || 'the config'}"`;
     // The button names the config recorded on the image, not whatever is
     // active: a stack tuned here belongs where the image came from.
     document.getElementById('bimg-wb-save-stack').textContent =
-        `Save stack to "${config?.name || 'config'}"…`;
+        `Save style LoRAs to "${config?.name || 'config'}"…`;
 }
 
 /** Hide the rows whose LoRA does not match what is typed in the filter box. */
@@ -2105,8 +2134,6 @@ function wireWorkbench($el) {
             [stack[i], stack[j]] = [stack[j], stack[i]];
         } else if (act === 'remove') {
             draft().stack.splice(i, 1);
-        } else if (act === 'mode') {
-            rule.mode = target.dataset.mode;
         } else if (act === 'pick') {
             askLoraTriggers(rule.model, splitLoraList(rule.triggers)).then(chosen => {
                 if (chosen === null) return;
@@ -2176,7 +2203,9 @@ function wireWorkbench($el) {
     $el.on('click', '#bimg-wb-add', async () => {
         const have = new Set(draft().stack.map(r => r.model).filter(Boolean));
         const files = await askLoraFiles(have, 'Add LoRAs to this image');
-        for (const model of files) draft().stack.push(createLoraRule({ model }));
+        // Added here, it is a style row: saving to the config is the only way
+        // to keep it, and that writes style rows (Q28).
+        for (const model of files) draft().stack.push({ ...createStyleRule({ model }), origin: 'style', keywords: '' });
         if (files.length) renderWorkbench();
     });
 
@@ -2331,8 +2360,13 @@ function workbenchSaveStack() {
     if (!config) return;
 
     const stack = workbench.session.draft.stack;
+    // Q28: only the style rows are the config's to be written. The trigger
+    // rows in this stack are universal — one image must not be able to retune
+    // a LoRA that every other config is using.
+    const style = styleRowsOf(stack);
+    const triggers = stack.length - style.length;
     if (!stackDiffers(stack, config.loraRules || [])) {
-        toastr.info('This stack already matches the config — nothing to save.');
+        toastr.info('The style LoRAs here already match the config — nothing to save.');
         return;
     }
 
@@ -2343,23 +2377,25 @@ function workbenchSaveStack() {
     if (removed) parts.push(`${removed} removed`);
 
     const ok = confirm(
-        `Replace the LoRA stack of "${config.name}" with the ${stack.length} row`
-        + `${stack.length === 1 ? '' : 's'} in this screen?`
+        `Replace the style LoRAs of "${config.name}" with the ${style.length} row`
+        + `${style.length === 1 ? '' : 's'} in this screen?`
         + (parts.length ? `\n\n${parts.join(', ')}.` : '')
+        + (triggers
+            ? `\n\nThe ${triggers} trigger LoRA${triggers === 1 ? '' : 's'} in this stack stay as they are: `
+              + 'they are universal, so anything changed on them applies to this image only.'
+            : '')
         + '\n\nThis writes straight to the saved config. Revert in the settings modal will not bring '
         + 'the old stack back.',
     );
     if (!ok) return;
 
-    // `useWhen` describes a row to the LLM and so plays no part in rendering an
-    // image: the workbench neither stores nor edits it. Carry the config's own
-    // text across by row id rather than writing the row out whole, which would
-    // blank every condition the user has written.
-    const conditions = new Map((config.loraRules || []).map(r => [r.id, r.useWhen]));
-    config.loraRules = stack.map(r => ({ ...r, useWhen: conditions.get(r.id) || '' }));
+    // A style row carries nothing the workbench cannot see, so it is written
+    // whole. `origin` and `keywords` belong to the stack, not to the config's
+    // own shape, and are dropped on the way back in.
+    config.loraRules = style.map(({ origin, keywords, ...rule }) => rule);
     saveSettings();
     renderWorkbench();
-    toastr.success(`LoRA stack saved to "${config.name}".`);
+    toastr.success(`Style LoRAs saved to "${config.name}".`);
 }
 
 // ── The Edit button on an image in the chat ───────────────
@@ -2471,7 +2507,7 @@ async function generateImage(modeId, inputs = {}, configId = null) {
         // context if the mode uses it
         const instruction = buildModeInstruction(mode, {
             ...inputs,
-            loraGuidance: buildLoraGuidance(config.loraRules),
+            loraGuidance: buildLoraGuidance(getTriggerLoras(), config.baseModel),
         });
         const chatContext = mode.usesChatContext ? getChatContext() : '';
         const llmPrompt = buildLlmPrompt(instruction, chatContext);
@@ -2775,18 +2811,18 @@ function showGenerateImageDialog(preselectedModeId = '') {
 // ── Settings Modal (Epic 2) ────────────────────────────────
 //
 // Two save regimes, made visible (Q11, option A):
-//   - CONFIG panels (Generation / Modes / LoRA Stack) edit `configDraft`, a
+//   - CONFIG panels (Generation / Modes / Style LoRAs) edit `configDraft`, a
 //     working copy of the active config. Save commits it, Revert throws it
 //     away, and closing the modal or switching config while it differs asks
 //     first. Generation always reads the saved config.
-//   - UNIVERSAL panels (Templates / Characters / Card Links / Server) write
-//     straight to the
-//     stored settings and carry no save controls.
+//   - UNIVERSAL panels (Trigger LoRAs / Templates / Characters / Card Links /
+//     Server) write straight to the stored settings and carry no save
+//     controls.
 // The modal is rebuilt on every open, so a draft never outlives it.
 
 const MODAL_ID = 'better-img-gen-modal';
 const CONFIG_PANELS = ['generation', 'modes', 'lora'];
-const UNIVERSAL_PANELS = ['templates', 'characters', 'links', 'server'];
+const UNIVERSAL_PANELS = ['triggers', 'templates', 'characters', 'links', 'server'];
 
 let settingsModal = null;
 let configDraft = null;
@@ -2829,8 +2865,9 @@ function openSettingsModal() {
                     <div class="better-img-gen-sidebar-group" id="better-img-gen-sidebar-config-group">Config</div>
                     ${sidebarItem('generation', '⚙', 'Generation', true)}
                     ${sidebarItem('modes', '💬', 'Modes')}
-                    ${sidebarItem('lora', '🎨', 'LoRA Stack')}
+                    ${sidebarItem('lora', '🎨', 'Style LoRAs')}
                     <div class="better-img-gen-sidebar-group second">Universal</div>
+                    ${sidebarItem('triggers', '⚡', 'Trigger LoRAs')}
                     ${sidebarItem('templates', '📋', 'Templates')}
                     ${sidebarItem('characters', '👤', 'Characters')}
                     ${sidebarItem('links', '🔗', 'Card Links')}
@@ -2942,6 +2979,7 @@ function renderConfigPanels() {
 }
 
 function renderUniversalPanels() {
+    setPanelHtml('triggers', buildTriggerPanel());
     setPanelHtml('templates', buildTemplatesPanel());
     refreshCharactersPanel();
     refreshCardLinksPanel();
@@ -2985,6 +3023,7 @@ function wireSettingsModal($modal) {
     wireGenerationPanel($modal);
     wireModesPanel($modal);
     wireLoraPanel($modal);
+    wireTriggerPanel($modal);
     wireTemplatesPanel($modal);
     wireServerPanel($modal);
 }
@@ -3232,7 +3271,7 @@ function wireModesPanel($modal) {
         if (field === 'name') $(this).closest('.better-img-gen-card').find('.better-img-gen-mode-title').text(this.value);
         // The LoRA panel names the modes that contain [[loras]]; both panels
         // exist at once, so that line goes stale unless it is redrawn here.
-        if (field === 'instruction' || field === 'name') refreshLoraGuidancePreview();
+        if (field === 'instruction' || field === 'name') refreshModeGuidancePreview();
         updateDraftState();
     });
 
@@ -3244,7 +3283,7 @@ function wireModesPanel($modal) {
         if (mode.instruction.trim() && !confirm(`Replace the text of "${mode.name}" with the "${template.name}" template?`)) return;
         loadTemplateIntoMode(configDraft, mode.id, template);
         $(this).closest('.better-img-gen-card').find('[data-mode-field="instruction"]').val(mode.instruction);
-        refreshLoraGuidancePreview();
+        refreshModeGuidancePreview();
         updateDraftState();
     });
 
@@ -3254,7 +3293,7 @@ function wireModesPanel($modal) {
         setPanelHtml('modes', buildModesPanel(configDraft));
         const card = $modal.find(`[data-mode-id="${mode.id}"]`).addClass('expanded');
         card[0]?.scrollIntoView({ block: 'nearest' });
-        refreshLoraGuidancePreview(); // a template may bring [[loras]] with it
+        refreshModeGuidancePreview(); // a template may bring [[loras]] with it
         updateDraftState();
     });
 
@@ -3264,7 +3303,7 @@ function wireModesPanel($modal) {
         try {
             removeMode(configDraft, mode.id);
             $(this).closest('.better-img-gen-card').remove();
-            refreshLoraGuidancePreview();
+            refreshModeGuidancePreview();
             updateDraftState();
         } catch (err) {
             toastr.error(err.message);
@@ -3299,36 +3338,17 @@ function wireLoraPanel($modal) {
         const q = String(text || '').trim().toLowerCase();
         $modal.find('#better-img-gen-lora-list .better-img-gen-lora-card').each((_, el) => {
             const rule = configDraft.loraRules.find(r => r.id === el.dataset.loraId);
-            const haystack = `${rule?.model || ''} ${rule?.keywords || ''} ${rule?.triggers || ''} ${rule?.useWhen || ''}`.toLowerCase();
+            const haystack = `${rule?.model || ''} ${rule?.triggers || ''}`.toLowerCase();
             el.hidden = q !== '' && !haystack.includes(q);
         });
     };
 
     /** Keep the collapsed header honest without rebuilding the card. */
     const refreshHeader = ($card, rule) => {
-        const keyword = rule.mode === 'keyword';
         $card.toggleClass('off', !rule.on);
         $card.find('.better-img-gen-lora-name').text(loraDisplayName(rule.model));
-        $card.find('.better-img-gen-lora-mode-badge')
-            .text(keyword ? 'triggered' : 'always')
-            .toggleClass('triggered', keyword).toggleClass('always', !keyword);
         $card.find('.better-img-gen-lora-readout').text(loraStrengthLabel(rule));
         $('#better-img-gen-lora-summary').text(loraSummaryText(configDraft.loraRules));
-        refreshGuidance($card, rule);
-    };
-
-    /**
-     * The guidance badge, the composed line under "Use when", and the panel's
-     * preview. Rebuilt in place rather than by redrawing the card, which would
-     * take the focus out of the field being typed into.
-     */
-    const refreshGuidance = ($card, rule) => {
-        $card.find('.better-img-gen-lora-guide-badge').remove();
-        const badge = loraGuidanceBadge(rule);
-        if (badge) $card.find('.better-img-gen-lora-readout').before(badge);
-        $card.find('.better-img-gen-lora-sent').text(loraGuidanceSample(rule));
-        $card.find('.better-img-gen-lora-nokw').prop('hidden', !loraNeedsKeyword(rule));
-        refreshLoraGuidancePreview();
     };
 
     $modal.on('input', '#better-img-gen-lora-filter', function () { applyFilter(this.value); });
@@ -3341,7 +3361,7 @@ function wireLoraPanel($modal) {
         const files = await askLoraFiles();
         if (files.length === 0) return;
         const added = files.map(model => {
-            const rule = createLoraRule({ model });
+            const rule = createStyleRule({ model });
             configDraft.loraRules.push(rule);
             return rule;
         });
@@ -3365,21 +3385,6 @@ function wireLoraPanel($modal) {
         if (from < 0 || to < 0 || to >= rules.length) return;
         [rules[from], rules[to]] = [rules[to], rules[from]];
         redraw(rules[to].id);
-    });
-
-    // Two buttons rather than a dropdown, so the whole choice is visible.
-    $modal.on('click', '.better-img-gen-seg-btn', function () {
-        const rule = ruleOf(this);
-        if (!rule) return;
-        const mode = this.dataset.loraMode;
-        if (rule.mode === mode) return;
-        rule.mode = mode;
-        const $card = $(this).closest('.better-img-gen-lora-card');
-        $card.find('.better-img-gen-seg-btn').removeClass('on');
-        $(this).addClass('on');
-        $card.find('.better-img-gen-lora-keywords').prop('hidden', mode !== 'keyword');
-        refreshHeader($card, rule);
-        updateDraftState();
     });
 
     $modal.on('click', '.better-img-gen-lora-pick', async function () {
@@ -3421,12 +3426,176 @@ function wireLoraPanel($modal) {
         }
 
         if (field === 'linked') $card.find('.better-img-gen-lora-clip').prop('hidden', this.checked);
-        // Changing the file invalidates the trigger words read from the old one.
+        // Changing the file invalidates the activation tags read from the old one.
         if (field === 'model') {
             $card.find('.better-img-gen-lora-pick').prop('disabled', !rule.model);
         }
         refreshHeader($card, rule);
         updateDraftState();
+    });
+}
+
+/**
+ * The universal Trigger LoRAs panel.
+ *
+ * Mirrors the Style LoRAs panel, with one difference that runs through all of
+ * it: there is no draft. Every change is written to the stored settings and
+ * persisted as it is made, like the other universal panels, because a row here
+ * belongs to no config and so has no config to be saved with.
+ */
+function wireTriggerPanel($modal) {
+    const rows = () => getStoredSettings().triggerLoras;
+    const indexOf = (el) => {
+        const id = $(el).closest('[data-trigger-id]').attr('data-trigger-id');
+        return rows().findIndex(r => r.id === id);
+    };
+    const rowOf = (el) => rows()[indexOf(el)];
+
+    const redraw = (expandId) => {
+        const filter = String($('#better-img-gen-trigger-filter').val() || '');
+        setPanelHtml('triggers', buildTriggerPanel());
+        if (filter) {
+            $('#better-img-gen-trigger-filter').val(filter);
+            applyFilter(filter);
+        }
+        if (expandId) $modal.find(`[data-trigger-id="${expandId}"]`).addClass('expanded');
+        refreshModeGuidancePreview();
+    };
+
+    const applyFilter = (text) => {
+        const q = String(text || '').trim().toLowerCase();
+        $modal.find('#better-img-gen-trigger-list .better-img-gen-trigger-card').each((_, el) => {
+            const row = rows().find(r => r.id === el.dataset.triggerId);
+            const haystack = `${row?.model || ''} ${row?.keywords || ''} ${row?.triggers || ''} ${row?.useWhen || ''}`
+                .toLowerCase();
+            el.hidden = q !== '' && !haystack.includes(q);
+        });
+    };
+
+    /** The collapsed header and the live hints, patched without a redraw. */
+    const refreshRow = ($card, row) => {
+        $card.toggleClass('off', !row.on);
+        $card.find('.better-img-gen-lora-name').text(loraDisplayName(row.model));
+        $card.find('.better-img-gen-lora-readout').text(loraStrengthLabel(row));
+        $card.find('.better-img-gen-base-summary').text(`for ${triggerBaseSummary(row)}`);
+        $card.find('.better-img-gen-lora-guide-badge').remove();
+        const badges = triggerBadges(row);
+        if (badges) $card.find('.better-img-gen-base-summary').before(badges);
+        $card.find('.better-img-gen-trigger-sent').text(triggerGuidanceSample(row));
+        $card.find('.better-img-gen-trigger-nokw').prop('hidden', !triggerNeedsKeyword(row));
+        $card.find('.better-img-gen-trigger-nobase').prop('hidden', row.bases.length > 0);
+        $('#better-img-gen-trigger-summary').text(triggerSummaryText(rows()));
+        persistSettings();
+        refreshModeGuidancePreview();
+    };
+
+    $modal.on('input', '#better-img-gen-trigger-filter', function () { applyFilter(this.value); });
+
+    $modal.on('click', '#better-img-gen-trigger-collapse', () => {
+        $modal.find('#better-img-gen-trigger-list .better-img-gen-trigger-card').removeClass('expanded');
+    });
+
+    $modal.on('click', '#better-img-gen-add-trigger', async () => {
+        const inList = new Set(rows().map(r => r.model).filter(Boolean));
+        const files = await askLoraFiles(inList, 'Add trigger LoRAs');
+        if (files.length === 0) return;
+        // A new row starts with the active config's base ticked. It is the one
+        // base we can be sure the user is working with, and an empty row would
+        // arrive unable to fire (Q26).
+        const base = savedActiveConfig()?.baseModel;
+        const added = files.map(model => {
+            const row = createTriggerLora({ model, bases: base ? [base] : [] });
+            rows().push(row);
+            return row;
+        });
+        persistSettings();
+        redraw(added.length === 1 ? added[0].id : null);
+        $modal.find(`[data-trigger-id="${added[added.length - 1].id}"]`)[0]
+            ?.scrollIntoView({ block: 'nearest' });
+    });
+
+    $modal.on('click', '.better-img-gen-trigger-remove', function () {
+        const row = rowOf(this);
+        if (!row) return;
+        // Universal: it goes from every config at once, so say so.
+        if (row.model && !confirm(`Remove ${loraDisplayName(row.model)} from the trigger LoRAs of every config?`)) return;
+        rows().splice(indexOf(this), 1);
+        persistSettings();
+        redraw();
+    });
+
+    $modal.on('click', '.better-img-gen-trigger-move', function () {
+        const from = indexOf(this);
+        const to = from + Number(this.dataset.dir);
+        const list = rows();
+        if (from < 0 || to < 0 || to >= list.length) return;
+        [list[from], list[to]] = [list[to], list[from]];
+        persistSettings();
+        redraw(list[to].id);
+    });
+
+    $modal.on('click', '.better-img-gen-base-chip', function () {
+        const row = rowOf(this);
+        if (!row) return;
+        const id = this.dataset.baseId;
+        row.bases = row.bases.includes(id) ? row.bases.filter(b => b !== id) : [...row.bases, id];
+        // Keep the stored order canonical, so two rows with the same bases
+        // read the same way in the header whatever order they were ticked in.
+        row.bases = BASE_MODELS.filter(b => row.bases.includes(b));
+        $(this).toggleClass('on', row.bases.includes(id));
+        refreshRow($(this).closest('.better-img-gen-trigger-card'), row);
+    });
+
+    $modal.on('click', '.better-img-gen-trigger-pick', async function () {
+        const row = rowOf(this);
+        if (!row?.model) return;
+        const chosen = await askLoraTriggers(row.model, splitLoraList(row.triggers));
+        if (chosen === null) return; // cancelled
+        row.triggers = chosen.join(', ');
+        persistSettings();
+        redraw(row.id);
+    });
+
+    $modal.on('input change', '[data-trigger-field]', function () {
+        const row = rowOf(this);
+        if (!row) return;
+        const field = this.dataset.triggerField;
+        const $card = $(this).closest('.better-img-gen-trigger-card');
+
+        // The "+ another base" dropdown adds a chip rather than holding a value.
+        if (field === 'addBase') {
+            if (!this.value) return;
+            if (!row.bases.includes(this.value)) {
+                row.bases = BASE_MODELS.filter(b => row.bases.includes(b) || b === this.value);
+            }
+            persistSettings();
+            redraw(row.id);
+            return;
+        }
+
+        if (this.type === 'checkbox') {
+            row[field] = this.checked;
+        } else if (field === 'sm' || field === 'sc') {
+            const n = Number(this.value);
+            if (this.value === '' || !Number.isFinite(n)) return;
+            row[field] = Math.min(LORA_STRENGTH_MAX, Math.max(LORA_STRENGTH_MIN, n));
+            $card.find(`[data-trigger-field="${field}"]`).each((_, el) => {
+                if (el !== this) el.value = row[field];
+            });
+        } else {
+            row[field] = this.value;
+        }
+
+        if (row.linked && (field === 'sm' || field === 'linked')) {
+            row.sc = loraStrength(row.sm);
+            $card.find('[data-trigger-field="sc"]').each((_, el) => { el.value = row.sc; });
+        }
+
+        if (field === 'linked') $card.find('.better-img-gen-lora-clip').prop('hidden', this.checked);
+        if (field === 'model') {
+            $card.find('.better-img-gen-trigger-pick').prop('disabled', !row.model);
+        }
+        refreshRow($card, row);
     });
 }
 
@@ -3674,6 +3843,8 @@ const BASE_MODEL_LABELS = {
     other: '— Not set —',
 };
 
+const baseModelLabel = (id) => BASE_MODEL_LABELS[id] || id;
+
 function buildGenerationPanel(c) {
     const s = getStoredSettings();
     const number = (label, key, attrs) => `
@@ -3815,8 +3986,9 @@ function buildModesPanel(c) {
                 The generate dialog lists these modes. The four fixed modes are in every config; add your own below.
                 [[prompt]] is replaced by the text typed in the dialog and [[CharacterName]] by the character name.
                 ${c.dialect === 'tags' ? 'Ask the LLM to write each character as [[Name]] so their stored tags are added.' : ''}
-                [[loras]] is replaced by the themes of this config's triggered LoRAs, so the LLM can aim for their
-                keywords — fill in "Use when" on a row under 🎨 LoRA Stack to describe it.
+                [[loras]] is replaced by the themes of the universal trigger LoRAs this config's base model can
+                use, so the LLM can aim for their keywords — fill in "Use when" on a row under ⚡ Trigger LoRAs
+                to describe it.
             </div>
             <div id="better-img-gen-mode-list">${cards}</div>
             <div class="better-img-gen-mode-actions">
@@ -3827,15 +3999,65 @@ function buildModesPanel(c) {
                 <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-mode">+ New Mode</button>
             </div>
         </div>
+        ${buildModeGuidancePreview(c)}
     `;
 }
 
-/** "3 always on · 2 triggered · 1 off or unset" for the panel subtitle. */
+/**
+ * The preview of what `[[loras]]` currently expands to, and which modes would
+ * receive it.
+ *
+ * It lives here rather than on either LoRA panel because both halves of the
+ * answer are this config's: which trigger LoRAs its base model can use, and
+ * which of its modes contain the placeholder at all (Q30). Without it the
+ * feature is invisible until a generation runs, and a row left out for want of
+ * a keyword looks like a bug.
+ */
+function buildModeGuidancePreview(c) {
+    const rows = getStoredSettings().triggerLoras || [];
+    const lines = loraGuidanceLines(rows, c.baseModel);
+    const unnameable = unnameableTriggerLoras(rows, c.baseModel);
+    const offBase = rows.filter(r => r.on && r.model && String(r.useWhen || '').trim()
+        && !r.bases.includes(c.baseModel)).length;
+    const usedBy = (c.modes || []).filter(m => String(m.instruction || '').includes('[[loras]]'));
+
+    const body = lines.length
+        ? lines.map(l => `<div class="better-img-gen-guide-line">${escapeHtml(l)}</div>`).join('')
+        : '<div class="better-img-gen-guide-empty">Nothing — no trigger LoRA for '
+            + `${escapeHtml(baseModelLabel(c.baseModel))} has both keywords and <em>Use when</em>.</div>`;
+
+    const reach = usedBy.length
+        ? `Reaches the LLM in ${usedBy.length} mode${usedBy.length === 1 ? '' : 's'}: `
+            + usedBy.map(m => escapeHtml(m.name)).join(', ') + '.'
+        : 'No mode contains [[loras]], so this list reaches nothing. Add it to a mode above.';
+    const warn = unnameable.length
+        ? ` <span class="better-img-gen-option-missing">⚠ ${unnameable.length} row`
+            + `${unnameable.length === 1 ? '' : 's'} left out for want of a keyword.</span>`
+        : '';
+    const other = offBase
+        ? ` ${offBase} described row${offBase === 1 ? '' : 's'} hidden: for other base models.`
+        : '';
+
+    return `
+        <div class="better-img-gen-section" id="better-img-gen-lora-guide">
+            <div class="better-img-gen-section-title">What [[loras]] expands to for this config</div>
+            <div class="better-img-gen-guide-preview">${body}</div>
+            <div class="better-img-gen-field-hint">${reach}${warn}${other}</div>
+        </div>
+    `;
+}
+
+/** Redraw that preview in place, from wherever the draft was changed. */
+function refreshModeGuidancePreview() {
+    const el = document.getElementById('better-img-gen-lora-guide');
+    if (el && configDraft) el.outerHTML = buildModeGuidancePreview(configDraft);
+}
+
+/** "3 on · 1 off or unset" for the Style LoRAs panel. */
 function loraSummaryText(rules) {
     if (!rules || rules.length === 0) return '';
-    const always = rules.filter(r => r.on && r.mode !== 'keyword' && r.model).length;
-    const triggered = rules.filter(r => r.on && r.mode === 'keyword' && r.model).length;
-    return `${always} always on · ${triggered} triggered · ${rules.length - always - triggered} off or unset`;
+    const on = rules.filter(r => r.on && r.model).length;
+    return `${on} on · ${rules.length - on} off or unset`;
 }
 
 /** `0.40` or `0.40 / 0.20` when the strengths are unlinked. */
@@ -3860,8 +4082,14 @@ function loraStrengthField(label, field, value) {
     `;
 }
 
-/** The chosen trigger words as chips, with the button that opens the picker. */
-function loraTriggerStrip(rule) {
+/**
+ * The chosen activation tags as chips, with the button that opens the picker.
+ *
+ * "Activation tags", not "trigger words": on a screen where a trigger LoRA
+ * fires on a trigger keyword, a third sense of the word is one too many (Q31).
+ * The stored field is still `triggers` — this is the label, not the data.
+ */
+function loraActivationStrip(rule, pickClass) {
     const triggers = splitLoraList(rule.triggers);
     const chips = triggers.length
         ? triggers.map(t => `<span class="better-img-gen-chip-sm">${escapeHtml(t)}</span>`).join('')
@@ -3869,79 +4097,15 @@ function loraTriggerStrip(rule) {
     return `
         <div class="better-img-gen-trigger-strip">
             ${chips}
-            <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-lora-pick"
+            <button class="better-img-gen-btn better-img-gen-btn-small ${pickClass}"
                     ${rule.model ? '' : 'disabled title="Choose a LoRA first."'}>Pick from file…</button>
         </div>
     `;
 }
 
-/** Is this a row with a condition written but no keyword to name it by? */
-function loraNeedsKeyword(rule) {
-    return unnameableLoraRows([rule]).length > 0;
-}
-
-/**
- * The line this row would contribute to `[[loras]]`, with both halves stubbed
- * when empty so the shape is visible before either is filled in.
- */
-function loraGuidanceSample(rule) {
-    const keywords = splitLoraList(rule.keywords).join(', ') || 'keywords';
-    return `${keywords} - ${String(rule.useWhen || '').trim() || 'your text here'}`;
-}
-
-/** `guided`, or `needs a keyword` for a row that cannot be listed. */
-function loraGuidanceBadge(rule) {
-    if (guidedLoraRows([rule]).length > 0) {
-        return '<span class="better-img-gen-badge better-img-gen-lora-guide-badge guided"'
-            + ' title="Described to the LLM by [[loras]]">guided</span>';
-    }
-    if (loraNeedsKeyword(rule)) {
-        return '<span class="better-img-gen-badge better-img-gen-lora-guide-badge needs-keyword"'
-            + ' title="Has a condition but no keyword to name it by">needs a keyword</span>';
-    }
-    return '';
-}
-
-/**
- * The panel's preview of what `[[loras]]` currently expands to, and which
- * modes would receive it. Without this the feature is invisible until a
- * generation runs, and a row left out for want of a keyword looks like a bug.
- */
-function buildLoraGuidancePreview(c) {
-    const lines = loraGuidanceLines(c.loraRules);
-    const unnameable = unnameableLoraRows(c.loraRules);
-    const usedBy = (c.modes || []).filter(m => String(m.instruction || '').includes('[[loras]]'));
-
-    const body = lines.length
-        ? lines.map(l => `<div class="better-img-gen-guide-line">${escapeHtml(l)}</div>`).join('')
-        : '<div class="better-img-gen-guide-empty">Nothing — no triggered row has <em>Use when</em> filled in.</div>';
-
-    const reach = usedBy.length
-        ? `Reaches the LLM in ${usedBy.length} mode${usedBy.length === 1 ? '' : 's'}: `
-            + usedBy.map(m => escapeHtml(m.name)).join(', ') + '.'
-        : 'No mode contains [[loras]], so this list reaches nothing. Add it to a mode under 💬 Modes.';
-    const warn = unnameable.length
-        ? ` <span class="better-img-gen-option-missing">⚠ ${unnameable.length} row`
-            + `${unnameable.length === 1 ? '' : 's'} left out for want of a keyword.</span>`
-        : '';
-
-    return `
-        <div class="better-img-gen-section" id="better-img-gen-lora-guide">
-            <div class="better-img-gen-section-title">What [[loras]] expands to</div>
-            <div class="better-img-gen-guide-preview">${body}</div>
-            <div class="better-img-gen-field-hint">${reach}${warn}</div>
-        </div>
-    `;
-}
-
-/** Redraw that preview in place, from wherever the draft was changed. */
-function refreshLoraGuidancePreview() {
-    const el = document.getElementById('better-img-gen-lora-guide');
-    if (el && configDraft) el.outerHTML = buildLoraGuidancePreview(configDraft);
-}
+// ── Style LoRAs panel (per config) ────────────────────────
 
 function buildLoraCard(rule, s, index, total) {
-    const keyword = rule.mode === 'keyword';
     return `
         <div class="better-img-gen-card better-img-gen-lora-card${rule.on ? '' : ' off'}" data-lora-id="${escapeHtml(rule.id)}">
             <div class="better-img-gen-card-header">
@@ -3950,8 +4114,7 @@ function buildLoraCard(rule, s, index, total) {
                         <input type="checkbox" data-lora-field="on"${rule.on ? ' checked' : ''}>
                     </label>
                     <span class="better-img-gen-lora-name">${escapeHtml(loraDisplayName(rule.model))}</span>
-                    <span class="better-img-gen-badge better-img-gen-lora-mode-badge ${keyword ? 'triggered' : 'always'}">${keyword ? 'triggered' : 'always'}</span>
-                    ${loraGuidanceBadge(rule)}
+                    <span class="better-img-gen-badge better-img-gen-lora-mode-badge always">always</span>
                     <span class="better-img-gen-lora-readout">${escapeHtml(loraStrengthLabel(rule))}</span>
                 </span>
                 <span class="better-img-gen-lora-controls">
@@ -3969,35 +4132,6 @@ function buildLoraCard(rule, s, index, total) {
                     <label>LoRA</label>
                     ${serverSelectHtml(s.cachedLoRAs, rule.model, '— Select LoRA —', 'data-lora-field="model"')}
                 </div>
-                <div class="better-img-gen-field" style="margin-bottom:8px;">
-                    <label>When to apply</label>
-                    <div class="better-img-gen-seg">
-                        <button class="better-img-gen-seg-btn${keyword ? '' : ' on'}"
-                                data-lora-mode="always">Always</button>
-                        <button class="better-img-gen-seg-btn${keyword ? ' on' : ''}"
-                                data-lora-mode="keyword">Triggered</button>
-                    </div>
-                </div>
-                <div class="better-img-gen-field better-img-gen-lora-keywords" style="margin-bottom:8px;"${keyword ? '' : ' hidden'}>
-                    <label>Trigger keywords</label>
-                    <input type="text" class="better-img-gen-input" data-lora-field="keywords"
-                           value="${escapeHtml(rule.keywords || '')}" placeholder="kissing, hugging, embrace">
-                    <div class="better-img-gen-field-hint">Any one of these in the prompt switches this LoRA on. Matched as whole words.</div>
-                </div>
-                <div class="better-img-gen-field better-img-gen-lora-keywords" style="margin-bottom:8px;"${keyword ? '' : ' hidden'}>
-                    <label>Use when</label>
-                    <textarea class="better-img-gen-textarea better-img-gen-lora-usewhen" data-lora-field="useWhen" rows="2"
-                              placeholder="the location is a dungeon, cellar or crypt">${escapeHtml(rule.useWhen || '')}</textarea>
-                    <div class="better-img-gen-field-hint">
-                        The condition, in your own words. Sent to the LLM as
-                        <code class="better-img-gen-lora-sent">${escapeHtml(loraGuidanceSample(rule))}</code>,
-                        so the keyword it is told to write is the one above. Only reaches the LLM in a mode whose
-                        instruction contains [[loras]]. Leave it empty to keep this row off the list.
-                    </div>
-                    <div class="better-img-gen-field-warn better-img-gen-lora-nokw"${loraNeedsKeyword(rule) ? '' : ' hidden'}>
-                        ⚠ No trigger keywords on this row, so there is nothing to name it by — it cannot be listed to the LLM.
-                    </div>
-                </div>
                 ${loraStrengthField('Strength', 'sm', rule.sm)}
                 <label class="better-img-gen-checkbox" style="margin:4px 0 8px;">
                     <input type="checkbox" data-lora-field="linked"${rule.linked ? ' checked' : ''}>
@@ -4007,8 +4141,8 @@ function buildLoraCard(rule, s, index, total) {
                     ${loraStrengthField('CLIP strength', 'sc', rule.sc)}
                 </div>
                 <div class="better-img-gen-field" style="margin-bottom:0;">
-                    <label>Trigger words added to the prompt</label>
-                    ${loraTriggerStrip(rule)}
+                    <label>Activation tags</label>
+                    ${loraActivationStrip(rule, 'better-img-gen-lora-pick')}
                     <div class="better-img-gen-field-hint">Prepended to the positive prompt whenever this LoRA applies. Skipped if the prompt already contains them.</div>
                 </div>
             </div>
@@ -4022,12 +4156,12 @@ function buildLoraPanel(c) {
     const cards = rules.map((rule, i) => buildLoraCard(rule, s, i, rules.length)).join('');
 
     return `
-        ${panelHeader('🎨', 'LoRA Stack', 'draft')}
+        ${panelHeader('🎨', 'Style LoRAs', 'draft')}
         <div class="better-img-gen-section">
             <div class="better-img-gen-section-subtitle">
-                An ordered stack of LoRAs for this config. Each one is switched on or off, has its own
-                strength, and either applies to every image or only when a keyword appears in the prompt.
-                They are chained in the order listed.
+                The LoRAs that give this config its look. Every one of them applies to <b>every image</b> this
+                config makes — a LoRA that should wait for a keyword belongs under ⚡ Trigger LoRAs instead,
+                where every config can use it. Chained in the order listed, before any trigger LoRA.
             </div>
             <div class="better-img-gen-lora-summary" id="better-img-gen-lora-summary">${loraSummaryText(rules)}</div>
             <div class="better-img-gen-filterbar">
@@ -4040,7 +4174,203 @@ function buildLoraPanel(c) {
                 ${cards || '<p style="color:#8a7a60;">No LoRAs yet. Press "+ Add LoRA" to build a stack.</p>'}
             </div>
         </div>
-        ${buildLoraGuidancePreview(c)}
+    `;
+}
+
+// ── Trigger LoRAs panel (universal) ───────────────────────
+//
+// Universal data, so this panel writes straight to the stored settings like
+// the other universal panels: there is no draft to save or revert, because a
+// row here belongs to no one config.
+
+/**
+ * The base models worth showing as chips: the ones this row is for, the ones
+ * any other row uses, and the ones the user's configs are set to. The rest of
+ * the nineteen go in the dropdown beside them — a row of nineteen chips is a
+ * wall, and almost all of it is bases this user does not own a model for.
+ */
+function visibleBaseModels(row) {
+    const s = getStoredSettings();
+    const seen = new Set(row?.bases || []);
+    for (const other of s.triggerLoras || []) for (const id of other.bases || []) seen.add(id);
+    for (const config of s.configs || []) if (config.baseModel) seen.add(config.baseModel);
+    return BASE_MODELS.filter(id => seen.has(id));
+}
+
+/** The base multi-select: toggle chips, plus a dropdown for the rest. */
+function triggerBaseChips(row) {
+    const here = savedActiveConfig()?.baseModel;
+    const shown = visibleBaseModels(row);
+    const chips = shown.map(id => `
+        <span class="better-img-gen-base-chip${row.bases.includes(id) ? ' on' : ''}${id === here ? ' here' : ''}"
+              data-base-id="${escapeHtml(id)}"
+              title="${id === here ? 'The active config’s base model' : 'Click to toggle'}">${escapeHtml(baseModelLabel(id))}</span>`).join('');
+    const rest = BASE_MODELS.filter(id => !shown.includes(id))
+        .map(id => `<option value="${escapeHtml(id)}">${escapeHtml(baseModelLabel(id))}</option>`).join('');
+    return `
+        <div class="better-img-gen-base-chips">
+            ${chips}
+            <select class="better-img-gen-select better-img-gen-base-add" data-trigger-field="addBase">
+                <option value="">+ another base…</option>
+                ${rest}
+            </select>
+        </div>
+    `;
+}
+
+/** Is this a row with a condition written but no keyword to name it by? */
+function triggerNeedsKeyword(row) {
+    return String(row.useWhen || '').trim() !== '' && splitLoraList(row.keywords).length === 0;
+}
+
+/**
+ * The line this row would contribute to `[[loras]]`, with both halves stubbed
+ * when empty so the shape is visible before either is filled in.
+ */
+function triggerGuidanceSample(row) {
+    const keywords = splitLoraList(row.keywords).join(', ') || 'keywords';
+    return `${keywords} - ${String(row.useWhen || '').trim() || 'your text here'}`;
+}
+
+/** What the collapsed header says about where this row can fire. */
+function triggerBaseSummary(row) {
+    if (!row.bases.length) return 'no base model';
+    return row.bases.map(baseModelLabel).join(', ');
+}
+
+/**
+ * The header badges. A dead row is marked first and in red: it is switched on,
+ * it looks finished, and it can never do anything (Q26).
+ */
+function triggerBadges(row) {
+    const out = [];
+    if (row.on && row.model && row.bases.length === 0) {
+        out.push('<span class="better-img-gen-badge better-img-gen-lora-guide-badge needs-keyword"'
+            + ' title="No base model ticked, so this row can never fire">no base · never fires</span>');
+    }
+    if (guidedTriggerLoras([row], savedActiveConfig()?.baseModel).length > 0) {
+        out.push('<span class="better-img-gen-badge better-img-gen-lora-guide-badge guided"'
+            + ' title="Described to the LLM by [[loras]] for the active config">guided</span>');
+    } else if (triggerNeedsKeyword(row)) {
+        out.push('<span class="better-img-gen-badge better-img-gen-lora-guide-badge needs-keyword"'
+            + ' title="Has a condition but no keyword to name it by">needs a keyword</span>');
+    }
+    return out.join('');
+}
+
+function buildTriggerCard(row, s, index, total) {
+    return `
+        <div class="better-img-gen-card better-img-gen-lora-card better-img-gen-trigger-card${row.on ? '' : ' off'}" data-trigger-id="${escapeHtml(row.id)}">
+            <div class="better-img-gen-card-header">
+                <span class="better-img-gen-card-title">
+                    <label class="better-img-gen-checkbox" title="Switch this LoRA on or off">
+                        <input type="checkbox" data-trigger-field="on"${row.on ? ' checked' : ''}>
+                    </label>
+                    <span class="better-img-gen-lora-name">${escapeHtml(loraDisplayName(row.model))}</span>
+                    ${triggerBadges(row)}
+                    <span class="better-img-gen-base-summary">for ${escapeHtml(triggerBaseSummary(row))}</span>
+                    <span class="better-img-gen-lora-readout">${escapeHtml(loraStrengthLabel(row))}</span>
+                </span>
+                <span class="better-img-gen-lora-controls">
+                    <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-trigger-move"
+                            data-dir="-1" title="Move up"${index === 0 ? ' disabled' : ''}>↑</button>
+                    <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-trigger-move"
+                            data-dir="1" title="Move down"${index === total - 1 ? ' disabled' : ''}>↓</button>
+                    <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-danger better-img-gen-trigger-remove"
+                            title="Remove this LoRA">✕</button>
+                    <span class="better-img-gen-card-toggle">▶</span>
+                </span>
+            </div>
+            <div class="better-img-gen-card-body">
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>LoRA</label>
+                    ${serverSelectHtml(s.cachedLoRAs, row.model, '— Select LoRA —', 'data-trigger-field="model"')}
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>Base models this LoRA is for</label>
+                    ${triggerBaseChips(row)}
+                    <div class="better-img-gen-field-hint">
+                        Only fires for a config whose base model is ticked here. The chip outlined in green is the
+                        active config’s.
+                    </div>
+                    <div class="better-img-gen-field-warn better-img-gen-trigger-nobase"${row.bases.length ? ' hidden' : ''}>
+                        ⚠ Nothing ticked, so this row can never fire. Tick the bases its file was trained for.
+                    </div>
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>Trigger keywords</label>
+                    <input type="text" class="better-img-gen-input" data-trigger-field="keywords"
+                           value="${escapeHtml(row.keywords || '')}" placeholder="dungeon, dungeon crawl, crypt">
+                    <div class="better-img-gen-field-hint">Any one of these in the prompt switches this LoRA on. Matched as whole words.</div>
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:8px;">
+                    <label>Use when</label>
+                    <textarea class="better-img-gen-textarea better-img-gen-lora-usewhen" data-trigger-field="useWhen" rows="2"
+                              placeholder="the location is a dungeon, cellar or crypt">${escapeHtml(row.useWhen || '')}</textarea>
+                    <div class="better-img-gen-field-hint">
+                        The condition, in your own words. Sent to the LLM as
+                        <code class="better-img-gen-lora-sent better-img-gen-trigger-sent">${escapeHtml(triggerGuidanceSample(row))}</code>,
+                        so the keyword it is told to write is the one above. Only reaches the LLM in a mode whose
+                        instruction contains [[loras]]. Leave it empty to keep this row off the list.
+                    </div>
+                    <div class="better-img-gen-field-warn better-img-gen-trigger-nokw"${triggerNeedsKeyword(row) ? '' : ' hidden'}>
+                        ⚠ No trigger keywords on this row, so there is nothing to name it by — it cannot be listed to the LLM.
+                    </div>
+                </div>
+                ${loraStrengthField('Strength', 'sm', row.sm)}
+                <label class="better-img-gen-checkbox" style="margin:4px 0 8px;">
+                    <input type="checkbox" data-trigger-field="linked"${row.linked ? ' checked' : ''}>
+                    Use one strength for both model and CLIP
+                </label>
+                <div class="better-img-gen-lora-clip"${row.linked ? ' hidden' : ''}>
+                    ${loraStrengthField('CLIP strength', 'sc', row.sc)}
+                </div>
+                <div class="better-img-gen-field" style="margin-bottom:0;">
+                    <label>Activation tags</label>
+                    ${loraActivationStrip(row, 'better-img-gen-trigger-pick')}
+                    <div class="better-img-gen-field-hint">Prepended to the positive prompt whenever this LoRA applies. Skipped if the prompt already contains them.</div>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+/** "2 usable with Illustrious · 1 can never fire" — what this config sees. */
+function triggerSummaryText(rows) {
+    if (!rows.length) return '';
+    const config = savedActiveConfig();
+    const usable = eligibleTriggerLoras(rows, config?.baseModel).length;
+    const dead = deadTriggerLoras(rows).length;
+    return `${rows.length} trigger LoRA${rows.length === 1 ? '' : 's'}`
+        + ` · ${usable} usable with ${baseModelLabel(config?.baseModel)} ("${config?.name || ''}")`
+        + (dead ? ` · ${dead} can never fire` : '');
+}
+
+function buildTriggerPanel() {
+    const s = getStoredSettings();
+    const rows = s.triggerLoras || [];
+    const cards = rows.map((row, i) => buildTriggerCard(row, s, i, rows.length)).join('');
+
+    return `
+        ${panelHeader('⚡', 'Trigger LoRAs', 'live')}
+        <div class="better-img-gen-section">
+            <div class="better-img-gen-section-subtitle">
+                Content LoRAs shared by every config: each one waits for one of its keywords to appear in the
+                prompt, and only fires for a config whose <b>base model</b> it is ticked for. Nothing here is
+                stored per config — the only thing a config decides is which base model it is, under ⚙ Generation.
+                Firing rows are chained after that config’s style LoRAs.
+            </div>
+            <div class="better-img-gen-lora-summary" id="better-img-gen-trigger-summary">${escapeHtml(triggerSummaryText(rows))}</div>
+            <div class="better-img-gen-filterbar">
+                <input type="text" class="better-img-gen-input" id="better-img-gen-trigger-filter"
+                       placeholder="Filter trigger LoRAs…">
+                <button class="better-img-gen-btn better-img-gen-btn-small" id="better-img-gen-trigger-collapse">Collapse all</button>
+                <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-trigger">+ Add LoRA</button>
+            </div>
+            <div id="better-img-gen-trigger-list">
+                ${cards || '<p style="color:#8a7a60;">No trigger LoRAs yet. Press "+ Add LoRA" to add one.</p>'}
+            </div>
+        </div>
     `;
 }
 
@@ -4142,13 +4472,13 @@ function askLoraFiles(inStackModels, title = 'Add LoRAs to this config') {
     });
 }
 
-/** The chips of the trigger-word dialog, once the file's metadata is in. */
+/** The chips of the activation-tag dialog, once the file's metadata is in. */
 function triggerChipsHtml(meta, selected) {
     const rows = markLikelyTriggers(meta?.tags);
     if (rows.length === 0) {
         return `<div class="better-img-gen-field-hint">
             This LoRA has no tag data in its file, so there is nothing to suggest. Type the
-            trigger words yourself below.
+            activation tags yourself below.
         </div>`;
     }
     const picked = new Set(selected);
@@ -4170,10 +4500,11 @@ function triggerMetaHtml(filename, meta) {
 }
 
 /**
- * The trigger-word dialog: the LoRA's own tag frequencies, read from the file,
- * with the counts shown so a real trigger word can be told from subject matter.
+ * The activation-tag dialog: the LoRA's own tag frequencies, read from the
+ * file, with the counts shown so a real activation tag can be told from
+ * subject matter.
  *
- * @returns {Promise<string[]|null>} the chosen words, or null when cancelled.
+ * @returns {Promise<string[]|null>} the chosen tags, or null when cancelled.
  */
 function askLoraTriggers(filename, selected) {
     return new Promise(resolve => {
@@ -4181,14 +4512,14 @@ function askLoraTriggers(filename, selected) {
             <div class="better-img-gen-dialog">
                 <div class="better-img-gen-dlg-meta" id="better-img-gen-trig-meta">${triggerMetaHtml(filename, null)}</div>
                 <div class="better-img-gen-dlg-label">
-                    Trigger words
+                    Activation tags
                     <button class="better-img-gen-btn-link" id="better-img-gen-trig-all">all</button>
                     <button class="better-img-gen-btn-link" id="better-img-gen-trig-none">none</button>
                 </div>
                 <div class="better-img-gen-field-hint" style="margin:0 0 9px;">
                     Tap the ones you want. They are added to the prompt whenever this LoRA applies.
-                    The number is how many training images carried that tag — a real trigger word is
-                    usually a made-up word on nearly every image.
+                    The number is how many training images carried that tag — a real activation tag
+                    is usually a made-up word on nearly every image.
                 </div>
                 <div class="better-img-gen-chips" id="better-img-gen-trig-chips">
                     <span class="better-img-gen-field-hint">Reading the file…</span>
@@ -4216,7 +4547,7 @@ function askLoraTriggers(filename, selected) {
 
         $dlg.dialog({
             dialogClass: 'better-img-gen-dialog',
-            title: `Trigger words — ${loraDisplayName(filename)}`,
+            title: `Activation tags — ${loraDisplayName(filename)}`,
             modal: true,
             width: 560,
             height: 520,
@@ -4240,7 +4571,7 @@ function askLoraTriggers(filename, selected) {
             console.warn('[BetterImgGen] LoRA metadata read failed:', err);
             $dlg.find('#better-img-gen-trig-chips').html(
                 '<span class="better-img-gen-field-hint">Could not read the file from ComfyUI. '
-                + 'Type the trigger words yourself below.</span>');
+                + 'Type the activation tags yourself below.</span>');
         });
     });
 }

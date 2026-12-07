@@ -7,11 +7,18 @@ import {
     loraStrength, loraClipStrength, loraDisplayName, describeLoraStack,
     findPixaromaNode, parsePixaromaState, buildPixaromaState, writePixaromaState,
     applyLoraStack, markLikelyTriggers, PIXAROMA_CLASS, PIXAROMA_STATE_INPUT,
-    buildLoraGuidance, loraGuidanceLines, guidedLoraRows, unnameableLoraRows,
+    buildLoraGuidance, loraGuidanceLines, loraGuidanceEntries,
+    guidedTriggerLoras, unnameableTriggerLoras, deadTriggerLoras,
+    composeStack, eligibleTriggerLoras, isTriggerRow,
 } from '../lora-stack.js';
-import { createLoraRule, normalizeLoraRule } from '../settings-model.js';
+import { createStyleRule, createTriggerLora, normalizeStackRow } from '../settings-model.js';
 
-const row = (overrides) => createLoraRule(overrides);
+/**
+ * A row of a composed stack. `mode: 'always' | 'keyword'` is accepted here
+ * because that is what stacks recorded against older images carry, and those
+ * must keep selecting the way they did — see the back-compatibility test below.
+ */
+const row = (overrides = {}) => normalizeStackRow({ on: true, sm: 1, sc: 1, ...overrides });
 
 /** A minimal but realistic API-format workflow: checkpoint → CLIP → sampler. */
 function workflowFixture() {
@@ -161,7 +168,7 @@ test('a trigger that is a substring of a prompt word is still added', () => {
 // ── Strengths ─────────────────────────────────────────────
 
 test('a linked row drives both strengths from sm, even with sc stored stale', () => {
-    const rule = normalizeLoraRule({ model: 'a.safetensors', sm: 0.4, sc: 0.4, linked: true });
+    const rule = normalizeStackRow({ model: 'a.safetensors', sm: 0.4, sc: 0.4, linked: true });
     rule.sm = 0.8; // as the slider would leave it
     assert.equal(loraStrength(rule.sm), 0.8);
     assert.equal(loraClipStrength(rule), 0.8, 'CLIP follows the model strength while linked');
@@ -170,15 +177,15 @@ test('a linked row drives both strengths from sm, even with sc stored stale', ()
 test('a linked row survives a round trip through storage still linked', () => {
     // The panel keeps sc equal to sm while a row is linked, precisely so that
     // this holds: normalisation treats mismatched strengths as unlinked.
-    const edited = { ...normalizeLoraRule({ model: 'a.safetensors', linked: true }), sm: 0.35, sc: 0.35 };
-    const reloaded = normalizeLoraRule(JSON.parse(JSON.stringify(edited)));
+    const edited = { ...normalizeStackRow({ model: 'a.safetensors', linked: true }), sm: 0.35, sc: 0.35 };
+    const reloaded = normalizeStackRow(JSON.parse(JSON.stringify(edited)));
     assert.equal(reloaded.linked, true);
     assert.equal(reloaded.sm, 0.35);
     assert.equal(loraClipStrength(reloaded), 0.35);
 });
 
 test('an unlinked row keeps its two strengths apart', () => {
-    const rule = normalizeLoraRule({ model: 'a.safetensors', sm: 0.8, sc: 0.2, linked: false });
+    const rule = normalizeStackRow({ model: 'a.safetensors', sm: 0.8, sc: 0.2, linked: false });
     assert.equal(rule.linked, false, 'mismatched stored strengths cannot be linked');
     assert.equal(loraClipStrength(rule), 0.2);
 });
@@ -476,79 +483,180 @@ test('no tag data suggests nothing at all', () => {
 
 // ── Telling the LLM which themes are available ────────────
 
-const guided = (overrides) => row({ mode: 'keyword', ...overrides });
+const BASE = 'illustrious';
+const trig = (overrides = {}) => createTriggerLora({ bases: [BASE], ...overrides });
 
 test('a described row becomes one line, labelled by its own keywords', () => {
-    const rules = [guided({
+    const rows = [trig({
         model: 'dungeonCore.safetensors',
         keywords: 'dungeon, dungeon crawl',
         useWhen: 'the location is a dungeon or crypt',
     })];
-    assert.equal(buildLoraGuidance(rules), 'dungeon, dungeon crawl - the location is a dungeon or crypt');
+    assert.equal(buildLoraGuidance(rows, BASE), 'dungeon, dungeon crawl - the location is a dungeon or crypt');
 });
 
 test('the label is the keywords the matcher listens for, so the two cannot drift', () => {
-    const rule = guided({
+    const rule = trig({
         model: 'a.safetensors',
         keywords: 'theme park',
         useWhen: 'the scene is at a fairground',
     });
-    const [line] = loraGuidanceLines([rule]);
+    const [line] = loraGuidanceLines([rule], BASE);
     const keyword = line.split(' - ')[0];
     // The LLM is told to write `keyword`; the keyword matcher must fire on it.
     assert.ok(matchLoraKeywords(`a crowd, ${keyword}, bright lights`, rule));
 });
 
 test('rows that cannot act on what they are told are left out', () => {
-    const rules = [
-        guided({ model: 'a.safetensors', keywords: 'dungeon', useWhen: 'underground' }),
-        guided({ model: 'b.safetensors', keywords: 'neon', useWhen: '   ' }),  // nothing written
-        guided({ model: 'c.safetensors', keywords: 'rain', useWhen: '' }),     // nothing written
-        guided({ model: 'd.safetensors', keywords: 'forest', useWhen: 'trees', on: false }),
-        guided({ model: '', keywords: 'castle', useWhen: 'a castle' }),        // no LoRA chosen
-        row({ model: 'e.safetensors', mode: 'always', useWhen: 'anything' }),  // applies regardless
+    const rows = [
+        trig({ model: 'a.safetensors', keywords: 'dungeon', useWhen: 'underground' }),
+        trig({ model: 'b.safetensors', keywords: 'neon', useWhen: '   ' }),  // nothing written
+        trig({ model: 'c.safetensors', keywords: 'rain', useWhen: '' }),     // nothing written
+        trig({ model: 'd.safetensors', keywords: 'forest', useWhen: 'trees', on: false }),
+        trig({ model: '', keywords: 'castle', useWhen: 'a castle' }),        // no LoRA chosen
+        trig({ model: 'e.safetensors', keywords: 'park', useWhen: 'a park', bases: ['pony'] }),
     ];
-    assert.deepEqual(loraGuidanceLines(rules), ['dungeon - underground']);
+    assert.deepEqual(loraGuidanceLines(rows, BASE), ['dungeon - underground']);
 });
 
 test('a condition with no keyword to name it by is reported, not silently dropped', () => {
-    const orphan = guided({ model: 'a.safetensors', keywords: '', useWhen: 'a throne room' });
-    const fine = guided({ model: 'b.safetensors', keywords: 'dungeon', useWhen: 'underground' });
-    assert.deepEqual(loraGuidanceLines([orphan, fine]), ['dungeon - underground']);
-    assert.deepEqual(unnameableLoraRows([orphan, fine]).map(r => r.model), ['a.safetensors']);
-    assert.deepEqual(guidedLoraRows([orphan, fine]).map(r => r.model), ['b.safetensors']);
+    const orphan = trig({ model: 'a.safetensors', keywords: '', useWhen: 'a throne room' });
+    const fine = trig({ model: 'b.safetensors', keywords: 'dungeon', useWhen: 'underground' });
+    assert.deepEqual(loraGuidanceLines([orphan, fine], BASE), ['dungeon - underground']);
+    assert.deepEqual(unnameableTriggerLoras([orphan, fine], BASE).map(r => r.model), ['a.safetensors']);
+    assert.deepEqual(guidedTriggerLoras([orphan, fine], BASE).map(r => r.model), ['b.safetensors']);
 });
 
-test('described rows keep their stack order, and a stack with none gives nothing', () => {
-    const rules = [
-        guided({ model: 'b.safetensors', keywords: 'park', useWhen: 'a park' }),
-        guided({ model: 'a.safetensors', keywords: 'dungeon', useWhen: 'a dungeon' }),
+test('described rows keep their list order, and a list with none gives nothing', () => {
+    const rows = [
+        trig({ model: 'b.safetensors', keywords: 'park', useWhen: 'a park' }),
+        trig({ model: 'a.safetensors', keywords: 'dungeon', useWhen: 'a dungeon' }),
     ];
-    assert.equal(buildLoraGuidance(rules), 'park - a park\ndungeon - a dungeon');
-    assert.equal(buildLoraGuidance([]), '');
-    assert.equal(buildLoraGuidance(undefined), '');
+    assert.equal(buildLoraGuidance(rows, BASE), 'park - a park\ndungeon - a dungeon');
+    assert.equal(buildLoraGuidance([], BASE), '');
+    assert.equal(buildLoraGuidance(undefined, BASE), '');
 });
 
 test('surrounding whitespace in a condition does not reach the LLM', () => {
-    const rules = [guided({ model: 'a.safetensors', keywords: ' dungeon ,, crypt ', useWhen: '  underground  ' })];
-    assert.equal(buildLoraGuidance(rules), 'dungeon, crypt - underground');
+    const rows = [trig({ model: 'a.safetensors', keywords: ' dungeon ,, crypt ', useWhen: '  underground  ' })];
+    assert.equal(buildLoraGuidance(rows, BASE), 'dungeon, crypt - underground');
 });
 
 test('rows stored before Use when existed load with it empty and stay silent', () => {
-    const old = normalizeLoraRule({ model: 'a.safetensors', mode: 'keyword', keywords: 'dungeon' });
+    const old = createTriggerLora({ model: 'a.safetensors', keywords: 'dungeon', bases: [BASE] });
     assert.equal(old.useWhen, '');
-    assert.deepEqual(loraGuidanceLines([old]), []);
-    assert.deepEqual(unnameableLoraRows([old]), []);
+    assert.deepEqual(loraGuidanceLines([old], BASE), []);
+    assert.deepEqual(unnameableTriggerLoras([old], BASE), []);
     // A non-string in storage must not reach the prompt as "undefined" or "[object Object]".
-    assert.equal(normalizeLoraRule({ model: 'a.safetensors', useWhen: { bad: 1 } }).useWhen, '');
-    assert.equal(normalizeLoraRule({ model: 'a.safetensors', useWhen: null }).useWhen, '');
+    assert.equal(createTriggerLora({ model: 'a.safetensors', useWhen: { bad: 1 } }).useWhen, '');
+    assert.equal(createTriggerLora({ model: 'a.safetensors', useWhen: null }).useWhen, '');
 });
 
 test('a condition survives a save-and-reload round trip', () => {
-    const rule = normalizeLoraRule({
-        model: 'a.safetensors', mode: 'keyword', keywords: 'dungeon', useWhen: 'underground',
+    const rule = createTriggerLora({
+        model: 'a.safetensors', keywords: 'dungeon', useWhen: 'underground', bases: [BASE],
     });
-    const reloaded = normalizeLoraRule(JSON.parse(JSON.stringify(rule)));
+    const reloaded = createTriggerLora(JSON.parse(JSON.stringify(rule)));
     assert.equal(reloaded.useWhen, 'underground');
-    assert.deepEqual(loraGuidanceLines([reloaded]), ['dungeon - underground']);
+    assert.deepEqual(loraGuidanceLines([reloaded], BASE), ['dungeon - underground']);
+});
+
+// ── Base models decide what a config can use (Q26, Q27) ───
+
+test('a trigger LoRA only applies to a config whose base it is ticked for', () => {
+    const rows = [
+        trig({ model: 'illu.safetensors', keywords: 'dungeon', bases: ['illustrious', 'noobai'] }),
+        trig({ model: 'pony.safetensors', keywords: 'dungeon', bases: ['pony'] }),
+    ];
+    assert.deepEqual(eligibleTriggerLoras(rows, 'illustrious').map(r => r.model), ['illu.safetensors']);
+    assert.deepEqual(eligibleTriggerLoras(rows, 'pony').map(r => r.model), ['pony.safetensors']);
+    assert.deepEqual(eligibleTriggerLoras(rows, 'flux1'), [], 'a base nothing covers gets nothing');
+});
+
+test('Q26: a row with no base ticked never fires, and is reported as dead', () => {
+    const dead = trig({ model: 'kiss.safetensors', keywords: 'kissing', useWhen: 'kissing', bases: [] });
+    for (const base of ['illustrious', 'pony', 'other', undefined]) {
+        assert.deepEqual(eligibleTriggerLoras([dead], base), [], `nothing fires for ${base}`);
+    }
+    assert.deepEqual(deadTriggerLoras([dead]).map(r => r.model), ['kiss.safetensors']);
+    // It is not described to the LLM either: aiming for a keyword that cannot
+    // fire wastes the one thing the guidance is spending — the model's attention.
+    assert.deepEqual(loraGuidanceLines([dead], 'illustrious'), []);
+});
+
+test('a switched-off or fileless row is never dead, only unusable', () => {
+    assert.deepEqual(deadTriggerLoras([trig({ model: 'a.safetensors', bases: [], on: false })]), []);
+    assert.deepEqual(deadTriggerLoras([trig({ model: '', bases: [] })]), []);
+});
+
+test('Q27: two files for one keyword are described to the LLM once', () => {
+    const rows = [
+        trig({ model: 'dungeon_illu.safetensors', keywords: 'dungeon, crypt', useWhen: 'underground', bases: ['illustrious'] }),
+        trig({ model: 'dungeon_pony.safetensors', keywords: 'dungeon, crypt', useWhen: 'underground', bases: ['illustrious', 'pony'] }),
+    ];
+    assert.deepEqual(loraGuidanceLines(rows, 'illustrious'), ['dungeon, crypt - underground']);
+    const [entry] = loraGuidanceEntries(rows, 'illustrious');
+    assert.equal(entry.models.length, 2, 'the line knows both files back it');
+    // Both still load: collapsing is about what the LLM is told, not what runs.
+    assert.equal(eligibleTriggerLoras(rows, 'illustrious').length, 2);
+});
+
+test('the first row wins when two share a keyword but describe it differently', () => {
+    const rows = [
+        trig({ model: 'a.safetensors', keywords: 'dungeon', useWhen: 'underground stone' }),
+        trig({ model: 'b.safetensors', keywords: 'dungeon', useWhen: 'a prison cell' }),
+    ];
+    assert.deepEqual(loraGuidanceLines(rows, BASE), ['dungeon - underground stone']);
+});
+
+// ── Composing the two lists into one stack (Q29) ──────────
+
+test('Q29: style rows come first, then the trigger rows this base allows', () => {
+    const style = [createStyleRule({ model: 'style1.safetensors' }), createStyleRule({ model: 'style2.safetensors' })];
+    const triggers = [
+        trig({ model: 'dungeon.safetensors', keywords: 'dungeon' }),
+        trig({ model: 'pony-only.safetensors', keywords: 'dungeon', bases: ['pony'] }),
+    ];
+    const stack = composeStack(style, triggers, BASE);
+    assert.deepEqual(stack.map(r => r.model),
+        ['style1.safetensors', 'style2.safetensors', 'dungeon.safetensors']);
+    assert.deepEqual(stack.map(r => r.origin), ['style', 'style', 'trigger']);
+});
+
+test('a composed stack applies style rows always and trigger rows on their keyword', () => {
+    const stack = composeStack(
+        [createStyleRule({ model: 'style.safetensors' })],
+        [trig({ model: 'dungeon.safetensors', keywords: 'dungeon' })],
+        BASE,
+    );
+    assert.deepEqual(selectActiveLoras(stack, 'a girl in a kitchen').map(r => r.model), ['style.safetensors']);
+    assert.deepEqual(selectActiveLoras(stack, 'a girl in a dungeon').map(r => r.model),
+        ['style.safetensors', 'dungeon.safetensors']);
+});
+
+test('a style row with keywords on it still applies to everything', () => {
+    // Keywords are meaningless on a style row, and a leftover one must not
+    // turn a config's own LoRA into something that waits for a word.
+    const stack = composeStack([createStyleRule({ model: 's.safetensors', keywords: 'dungeon' })], [], BASE);
+    assert.equal(isTriggerRow(stack[0]), false);
+    assert.deepEqual(selectActiveLoras(stack, 'a kitchen').map(r => r.model), ['s.safetensors']);
+});
+
+test('a stack recorded before the split still selects the way it did', () => {
+    // No `origin`: `mode` is all these rows have, and an image reopened a month
+    // later has to re-render as it was made.
+    const recorded = [
+        row({ model: 'style.safetensors', mode: 'always' }),
+        row({ model: 'kiss.safetensors', mode: 'keyword', keywords: 'kissing' }),
+    ];
+    assert.deepEqual(selectActiveLoras(recorded, 'a kitchen').map(r => r.model), ['style.safetensors']);
+    assert.deepEqual(selectActiveLoras(recorded, 'two girls kissing').map(r => r.model),
+        ['style.safetensors', 'kiss.safetensors']);
+});
+
+test('composing with no trigger list, or none eligible, leaves the style rows alone', () => {
+    const style = [createStyleRule({ model: 'a.safetensors' })];
+    assert.deepEqual(composeStack(style, undefined, BASE).map(r => r.model), ['a.safetensors']);
+    assert.deepEqual(composeStack(style, [], BASE).map(r => r.model), ['a.safetensors']);
+    assert.deepEqual(composeStack(undefined, undefined, BASE), []);
 });

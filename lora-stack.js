@@ -5,22 +5,25 @@
 // Pure module, no SillyTavern imports, so it can be tested with
 // `node --test tests/lora-stack.test.js`.
 //
-// Each row of a config's `loraRules` is one LoRA in an ordered stack:
+// A generation's stack is composed from two lists:
 //
-//   { id, model, on, mode: 'always' | 'keyword', keywords, useWhen, sm, sc, linked, triggers }
+//   style    the config's own `loraRules`, which apply to every image it makes
+//   trigger  the universal `triggerLoras`, which apply to a config whose base
+//            model they are ticked for, when a keyword turns up in the prompt
 //
-// A row applies when it is switched on, has a LoRA chosen, and either runs in
-// `always` mode (style LoRAs, on for every image this config makes) or in
-// `keyword` mode with one of its keywords present in the prompt (scene LoRAs).
+// `composeStack` merges them into one ordered array — style rows first (Q29) —
+// where each row carries an `origin` saying which list it came from. From
+// there on the stack is one thing: it is what gets recorded against the image,
+// what the workbench edits, and what is written into the workflow.
 //
 // Rows that apply are chained in array order onto the checkpoint's MODEL and
-// CLIP outputs, each at its own strength, and their trigger words are
-// prepended to the positive prompt. We inject the trigger words ourselves
-// rather than reading them back out of a loader node, so no particular node
-// pack or workflow wiring is required.
+// CLIP outputs, each at its own strength, and their activation tags are
+// prepended to the positive prompt. We inject those ourselves rather than
+// reading them back out of a loader node, so no particular node pack or
+// workflow wiring is required.
 // ============================================================
 
-import { splitLoraList } from './settings-model.js';
+import { splitLoraList, normalizeStackRow } from './settings-model.js';
 
 /** Escape a string for literal use inside a RegExp. */
 function escapeRegExp(str) {
@@ -63,7 +66,48 @@ export function matchLoraKeywords(prompt, rule) {
 }
 
 /**
- * The rows that apply to this prompt, in stack order.
+ * Is this row one that waits for a keyword?
+ *
+ * `origin` is what says so now. `mode` is still read for stacks recorded
+ * against an image before the split, which must keep re-rendering the way they
+ * were made rather than suddenly applying every row to everything.
+ */
+export function isTriggerRow(rule) {
+    if (rule?.origin) return rule.origin === 'trigger';
+    return rule?.mode === 'keyword';
+}
+
+/**
+ * Q26: the trigger LoRAs a config can use at all — switched on, with a file,
+ * and ticked for that config's base model. A row with no base ticked covers
+ * nothing and so fires for no config; that is the point of it, not an oversight
+ * to paper over with a wildcard.
+ */
+export function eligibleTriggerLoras(triggerLoras, baseModel) {
+    return (Array.isArray(triggerLoras) ? triggerLoras : []).filter(row => (
+        row && row.on !== false && !!row.model
+        && Array.isArray(row.bases) && row.bases.includes(baseModel)
+    ));
+}
+
+/**
+ * The whole stack for one generation: the config's style rows, then the
+ * trigger rows its base model allows (Q29).
+ *
+ * Order is not cosmetic — it is the order the LoRAs are chained in and the
+ * order their activation tags are prepended in. Style first, because the style
+ * rows are the config's identity and the triggered content layers onto it.
+ */
+export function composeStack(styleRules, triggerLoras, baseModel) {
+    const style = (Array.isArray(styleRules) ? styleRules : [])
+        .map(rule => normalizeStackRow({ ...rule, origin: 'style' }));
+    const trigger = eligibleTriggerLoras(triggerLoras, baseModel)
+        .map(row => normalizeStackRow({ ...row, origin: 'trigger' }));
+    return [...style, ...trigger];
+}
+
+/**
+ * The rows of a composed stack that apply to this prompt, in stack order.
  *
  * A row with no LoRA chosen is skipped rather than sent to ComfyUI as an empty
  * filename, which would fail the whole prompt.
@@ -71,7 +115,7 @@ export function matchLoraKeywords(prompt, rule) {
 export function selectActiveLoras(rules, prompt) {
     return (Array.isArray(rules) ? rules : []).filter((rule) => {
         if (!rule || rule.on === false || !rule.model) return false;
-        if (rule.mode === 'keyword') return matchLoraKeywords(prompt, rule);
+        if (isTriggerRow(rule)) return matchLoraKeywords(prompt, rule);
         return true;
     });
 }
@@ -115,13 +159,13 @@ export function pendingLoraTriggers(prompt, activeRules) {
 /** One line per active row, for the console: `name @ 0.4/0.4 (always)`. */
 export function describeLoraStack(activeRules) {
     return (activeRules || [])
-        .map(r => `${loraDisplayName(r.model)} @ ${loraStrength(r.sm)}/${loraClipStrength(r)} (${r.mode === 'keyword' ? 'triggered' : 'always'})`)
+        .map(r => `${loraDisplayName(r.model)} @ ${loraStrength(r.sm)}/${loraClipStrength(r)} (${isTriggerRow(r) ? 'triggered' : 'always'})`)
         .join(' → ');
 }
 
 // ── Telling the LLM which themes are available ────────────
 //
-// A `keyword` row only applies if its keyword turns up in the prompt, which
+// A trigger LoRA only applies if its keyword turns up in the prompt, which
 // until now was left to chance: the LLM had no idea the row existed. A row
 // with `useWhen` filled in is described to the LLM before it writes, through
 // the `[[loras]]` placeholder in a mode's instruction.
@@ -131,20 +175,21 @@ export function describeLoraStack(activeRules) {
 // `matchLoraKeywords` listens for. A free-text line could drift from the
 // row's keywords, and the failure is silent: the model writes the word it was
 // given, nothing matches, and the LoRA never loads.
+//
+// Everything here is answered for one config, because the answer depends on
+// its base model: a row for Pony has nothing to say to an Illustrious config,
+// and listing it would have the LLM aim for a keyword that cannot fire.
 
 /**
- * The rows described to the LLM, in stack order.
+ * The rows described to the LLM for this config, in list order.
  *
- * `always` rows are left out: they apply whatever the prompt says, so listing
- * them only invites the model to force the theme in. A row needs both its
- * keywords (to be named by) and `useWhen` (to be explained by) — see
- * `unnameableLoraRows` for the half-filled case.
+ * A row needs to be usable here (Q26), to have keywords to be named by, and
+ * `useWhen` to be explained by — see `unnameableTriggerLoras` for the
+ * half-filled case.
  */
-export function guidedLoraRows(rules) {
-    return (Array.isArray(rules) ? rules : []).filter(rule => (
-        rule && rule.on !== false && rule.model && rule.mode === 'keyword'
-        && String(rule.useWhen || '').trim() !== ''
-        && splitLoraList(rule.keywords).length > 0
+export function guidedTriggerLoras(triggerLoras, baseModel) {
+    return eligibleTriggerLoras(triggerLoras, baseModel).filter(row => (
+        String(row.useWhen || '').trim() !== '' && splitLoraList(row.keywords).length > 0
     ));
 }
 
@@ -153,24 +198,59 @@ export function guidedLoraRows(rules) {
  * written and the keywords are not, so there is no word to tell the LLM to
  * use. Reported in the panel rather than dropped in silence.
  */
-export function unnameableLoraRows(rules) {
-    return (Array.isArray(rules) ? rules : []).filter(rule => (
-        rule && rule.on !== false && rule.mode === 'keyword'
-        && String(rule.useWhen || '').trim() !== ''
-        && splitLoraList(rule.keywords).length === 0
+export function unnameableTriggerLoras(triggerLoras, baseModel) {
+    return eligibleTriggerLoras(triggerLoras, baseModel).filter(row => (
+        String(row.useWhen || '').trim() !== '' && splitLoraList(row.keywords).length === 0
     ));
 }
 
+/**
+ * Rows that can never fire for any config, because no base model is ticked.
+ * Not specific to a config, so the panel can mark them wherever it is open.
+ */
+export function deadTriggerLoras(triggerLoras) {
+    return (Array.isArray(triggerLoras) ? triggerLoras : []).filter(row => (
+        row && row.on !== false && !!row.model && (!Array.isArray(row.bases) || row.bases.length === 0)
+    ));
+}
+
+/**
+ * The lines `[[loras]]` becomes, as `{ keywords, useWhen, models }`.
+ *
+ * Q27 keeps the list flat — one row per LoRA file — so one idea can be two
+ * rows: a dungeon LoRA for Illustrious and another for Pony, sharing a
+ * keyword. Rows with the same keywords collapse into a single line here, or
+ * the LLM would be told to write "dungeon" twice and the second line would
+ * contradict nothing while using up its attention.
+ *
+ * The first row's `useWhen` wins. Two rows for one keyword describing
+ * different conditions is a contradiction the user has to resolve; picking one
+ * is at least stable between generations.
+ */
+export function loraGuidanceEntries(triggerLoras, baseModel) {
+    const byKeywords = new Map();
+    for (const row of guidedTriggerLoras(triggerLoras, baseModel)) {
+        const keywords = splitLoraList(row.keywords);
+        const key = keywords.join('|').toLowerCase();
+        const seen = byKeywords.get(key);
+        if (seen) {
+            seen.models.push(row.model);
+            continue;
+        }
+        byKeywords.set(key, { keywords, useWhen: String(row.useWhen).trim(), models: [row.model] });
+    }
+    return [...byKeywords.values()];
+}
+
 /** One line per described row: `dungeon, dungeon crawl - the location is …`. */
-export function loraGuidanceLines(rules) {
-    return guidedLoraRows(rules).map(
-        rule => `${splitLoraList(rule.keywords).join(', ')} - ${String(rule.useWhen).trim()}`,
-    );
+export function loraGuidanceLines(triggerLoras, baseModel) {
+    return loraGuidanceEntries(triggerLoras, baseModel)
+        .map(entry => `${entry.keywords.join(', ')} - ${entry.useWhen}`);
 }
 
 /** The whole block `[[loras]]` becomes, or '' when no row qualifies. */
-export function buildLoraGuidance(rules) {
-    return loraGuidanceLines(rules).join('\n');
+export function buildLoraGuidance(triggerLoras, baseModel) {
+    return loraGuidanceLines(triggerLoras, baseModel).join('\n');
 }
 
 // ── Applying the stack to a workflow ──────────────────────

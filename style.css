@@ -969,6 +969,65 @@ code.better-img-gen-lora-sent {
     font-style: italic;
 }
 
+/* ── Base models on a trigger LoRA ───────────────────────── */
+
+.better-img-gen-base-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+/* A chip is the control, not a label: ticked ones are filled, the rest are
+   outlined, so a row's coverage reads at a glance without opening a menu. */
+.better-img-gen-base-chip {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 11px;
+    padding: 2px 10px;
+    border-radius: 10px;
+    cursor: pointer;
+    background: #1e1b18;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+    user-select: none;
+}
+
+.better-img-gen-base-chip:hover {
+    border-color: #e08a4e;
+    color: #e08a4e;
+}
+
+.better-img-gen-base-chip.on {
+    border-style: solid;
+    background: #3a2d1f;
+    border-color: #5a4028;
+    color: #e08a4e;
+}
+
+/* The active config's own base, so "will this fire for me?" is answerable
+   without leaving the panel. */
+.better-img-gen-base-chip.here {
+    box-shadow: inset 0 0 0 1px #80c080;
+}
+
+select.better-img-gen-base-add {
+    width: auto;
+    font-size: 11px;
+    padding: 2px 6px;
+}
+
+.better-img-gen-base-summary {
+    font-size: 11px;
+    color: #8a7a60;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.better-img-gen-lora-card.off .better-img-gen-base-summary {
+    opacity: 0.45;
+}
+
 /* ── LoRA dialogs (Add LoRA, trigger words) ──────────────── */
 
 .better-img-gen-dialog {
