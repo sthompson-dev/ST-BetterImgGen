@@ -16,6 +16,7 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 - **LoRA nicknames and thumbnails** — Name a LoRA what you actually call it, and see the preview image ComfyUI serves for it, on every card, every stack row and in the Add-LoRA picker
 - **Character LoRAs** — Give a character a LoRA of their own and it loads whenever they turn up in a prompt, with its keyword injected where their tags go rather than at the front of the prompt
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
+- **Quick Bar** — A rail parked on the edge of the window: switch config, pick a mode and generate without going through the wand menu, with the progress of the current generation and the last few images on it. Drag it anywhere on either edge, or hide it
 - **Wand Menu** — Generate, configure and manage character tags from the extensions bar
 
 ## Installation
@@ -104,6 +105,21 @@ Existing settings are moved into a config named `Default` the first time this ve
 Use **New** or **Duplicate** in the config bar to set up another model, and the dropdown to switch.
 
 ## Usage
+
+### The quick bar
+
+A narrow tab sits on the right edge of the window. Click it and it slides out with everything you reach
+for often: which config is active, which mode to use, and **Generate**. While a generation runs the bar
+shows where it has got to, and the last three images it made sit at the bottom — click one to open it in
+the workbench. **⚙ Settings** opens the full settings modal.
+
+Drag the bar by its grip (⠿) to move it up and down, or across to the left edge; it stays where you put it.
+To get rid of it, choose **◈ Hide quick bar** in the wand menu, and the same entry brings it back.
+
+The config dropdown sets the **active** config. If the card you are chatting to is linked to a config, a
+line under the dropdown says so — that link wins for this chat whatever is active, as it does everywhere else.
+
+### Generating from the wand menu
 
 Open the wand menu in the extensions bar and choose **Generate Image**. Pick a mode of the active config;
 Portraits asks for a character name, Custom and No Context ask for a description.
@@ -275,6 +291,7 @@ better-img-gen/
 ├── lora-stack.js                — Stack composition, base gating, LoRA Loader state
 ├── image-workbench.js           — Per-image record, attempt session, config diffing
 ├── config-links.js              — Character card → config links, pruning, row ordering
+├── hud-state.js                 — Quick bar: where it is parked, progress stages, recent images
 ├── tests/                       — node --test tests/<file>.test.js
 ├── style.css                    — UI styles
 ├── st-betterimgen.cjs           — ST server plugin (ComfyUI proxy)

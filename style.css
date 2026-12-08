@@ -2147,3 +2147,227 @@ select.better-img-gen-base-add {
 .better-img-gen-field-hint.warn {
     color: #d8b060;
 }
+
+/* ── Quick bar (edge rail) ─────────────────────────────────
+   Parked on an edge of the window: a narrow tab when closed, a panel that
+   slides out from it when open. Fixed to the viewport rather than to any host
+   container, because ST rebuilds its panels and would take the rail with them.
+   z-index sits under jQuery UI dialogs (100+) so the settings modal it opens
+   is never trapped behind it. */
+
+.better-img-gen-hud {
+    position: fixed;
+    z-index: 60;
+    display: flex;
+    align-items: stretch;
+    font-family: 'Cascadia Code', Consolas, monospace;
+    font-size: 12px;
+    color: #d4c4a8;
+    background: #1e1b18;
+    border: 1px solid #5a4a3a;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, .55);
+    user-select: none;
+}
+
+.better-img-gen-hud[data-side="right"] {
+    right: 0;
+    border-right: none;
+    border-radius: 5px 0 0 5px;
+}
+
+.better-img-gen-hud[data-side="left"] {
+    left: 0;
+    flex-direction: row-reverse;
+    border-left: none;
+    border-radius: 0 5px 5px 0;
+}
+
+.better-img-gen-hud.dragging {
+    opacity: .92;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, .75);
+}
+
+/* The tab: all that is visible when the rail is closed. */
+.better-img-gen-hud-tab {
+    flex: 0 0 26px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 10px 0;
+    background: #241f1b;
+    color: #e08a4e;
+    cursor: pointer;
+}
+
+.better-img-gen-hud-tab:hover {
+    background: #3d3530;
+}
+
+.better-img-gen-hud[data-side="right"] .better-img-gen-hud-tab {
+    border-right: 1px solid #3d3530;
+}
+
+.better-img-gen-hud[data-side="left"] .better-img-gen-hud-tab {
+    border-left: 1px solid #3d3530;
+}
+
+.better-img-gen-hud-logo {
+    font-size: 14px;
+    line-height: 1;
+}
+
+.better-img-gen-hud-vtext {
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    font-size: 10px;
+    letter-spacing: 1px;
+    color: #8a7a60;
+}
+
+.better-img-gen-hud-grip {
+    color: #6a5a46;
+    font-size: 12px;
+    line-height: 1;
+    cursor: grab;
+}
+
+.better-img-gen-hud-grip:active {
+    cursor: grabbing;
+}
+
+/* The panel. Closed is the default so a fresh install costs 26px, not 240. */
+.better-img-gen-hud-body {
+    display: none;
+    width: 240px;
+    padding: 10px;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 80vh;
+    overflow-y: auto;
+}
+
+.better-img-gen-hud.open .better-img-gen-hud-body {
+    display: flex;
+}
+
+.better-img-gen-hud-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.better-img-gen-hud-name {
+    flex: 1;
+    color: #f0dcc0;
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Three states, and only ones we can stand behind: no URL, answered within
+   the cache window, not checked recently. Never "connected" on a URL alone. */
+.better-img-gen-hud-dot {
+    font-size: 10px;
+}
+
+.better-img-gen-hud-dot.good    { color: #80c080; }
+.better-img-gen-hud-dot.unknown { color: #8a7a60; }
+.better-img-gen-hud-dot.bad     { color: #ff8080; }
+
+.better-img-gen-hud-linked {
+    color: #e08a4e;
+    font-size: 10px;
+    line-height: 1.45;
+}
+
+.better-img-gen-hud .better-img-gen-field {
+    margin: 0;
+}
+
+.better-img-gen-hud .better-img-gen-select,
+.better-img-gen-hud .better-img-gen-input,
+.better-img-gen-hud .better-img-gen-textarea {
+    width: 100%;
+}
+
+.better-img-gen-hud-gen {
+    width: 100%;
+}
+
+.better-img-gen-hud-prog-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: #8a7a60;
+    margin-bottom: 3px;
+}
+
+.better-img-gen-hud-prog-bar {
+    height: 4px;
+    background: #241f1b;
+    border-radius: 2px;
+    overflow: hidden;
+}
+
+.better-img-gen-hud-prog-bar > i {
+    display: block;
+    height: 100%;
+    width: 0;
+    background: #e08a4e;
+    transition: width .3s ease;
+}
+
+.better-img-gen-hud-section {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: #8a7a60;
+    border-bottom: 1px solid #3d3530;
+    padding-bottom: 3px;
+}
+
+.better-img-gen-hud-recent {
+    display: flex;
+    gap: 5px;
+}
+
+.better-img-gen-hud-recent-item {
+    width: 38px;
+    height: 38px;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    background-color: #2f2a26;
+    background-size: cover;
+    background-position: center;
+    cursor: pointer;
+}
+
+.better-img-gen-hud-recent-item:hover {
+    border-color: #e08a4e;
+}
+
+.better-img-gen-hud-empty {
+    color: #6a5a46;
+    font-size: 10px;
+    font-style: italic;
+}
+
+.better-img-gen-hud-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.better-img-gen-hud-actions .better-img-gen-btn {
+    flex: 1;
+}
+
+/* A narrow window has no room to give up 240px to a panel, and the tab alone
+   is still a one-click way into the settings modal. */
+@media (max-width: 600px) {
+    .better-img-gen-hud-body {
+        width: 200px;
+    }
+}

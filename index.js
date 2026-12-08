@@ -18,6 +18,9 @@ import {
     addMode, removeMode, loadTemplateIntoMode, serverOptions, missingServerValues,
 } from './config-draft.js';
 import {
+    normalizeHud, clampHudTop, hudSideFromDrop, stageView, modeInputKind, recentImages,
+} from './hud-state.js';
+import {
     missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt,
     buildCharacterTestScene, resolveCharacterTest,
 } from './prompt-pipeline.js';
@@ -128,6 +131,9 @@ jQuery(async () => {
     }
 
     initStep('event listener registration', registerEventListeners);
+    // After settings, because the rail reads where it was parked; its own step
+    // so a failure here cannot take the wand entry or the listeners with it.
+    initStep('quick bar', mountHud);
 
     console.log('[BetterImgGen] Extension initialized');
 });
@@ -159,6 +165,13 @@ function saveToLocalStorage(settings) {
 function persistSettings() {
     saveSettingsDebounced();
     saveToLocalStorage(getStoredSettings());
+    // One place to catch every config switch, rename and delete. Guarded: the
+    // rail is a convenience, and a fault in it must never cost a save.
+    try {
+        renderHud();
+    } catch (err) {
+        console.error('[BetterImgGen] Quick bar refresh failed:', err);
+    }
 }
 
 /**
@@ -394,6 +407,9 @@ function showWandMenuDialog() {
                 <button class="menu-button" id="bimg-wand-portraits" style="padding:10px;font-size:14px;text-align:left;">
                     🎨 Generate Image
                 </button>
+                <button class="menu-button" id="bimg-wand-hud" style="padding:10px;font-size:14px;text-align:left;">
+                    ${hudState().visible ? '◈ Hide quick bar' : '◈ Show quick bar'}
+                </button>
             </div>
         </div>
     `;
@@ -420,6 +436,344 @@ function showWandMenuDialog() {
         dlg.dialog('close');
         showGenerateImageDialog();
     });
+    // Hiding the rail has to be undoable from somewhere that is always there,
+    // which is this menu — otherwise hiding it once would hide it for good.
+    document.getElementById('bimg-wand-hud').addEventListener('click', () => {
+        dlg.dialog('close');
+        writeHudState({ visible: !hudState().visible });
+        mountHud();
+    });
+}
+
+// ── Quick bar (edge rail) ─────────────────────────────────
+//
+// Why this exists: everything the user does often sat three clicks deep —
+// wand → "Better Image Generation" → Configure — including switching config
+// and firing a generation. The rail parks those on the edge of the window:
+// one click to slide it out, one to generate. The settings modal is still
+// where editing happens; this is only the shortcut to it.
+//
+// It lives on document.body, not inside any host container, because ST
+// rebuilds its panels and would take the rail with them (the wand entry needs
+// a MutationObserver for exactly that reason). Pure state — where it is
+// parked, what the progress row says, which input a mode needs — is in
+// hud-state.js.
+
+const HUD_ID = 'better-img-gen-hud';
+
+/** Which generation stage is running, or null. Drives the progress row. */
+let hudStage = null;
+/** Set while the user is dragging, so a background save cannot re-render under them. */
+let hudDragging = false;
+
+function hudState() {
+    const stored = getStoredSettings();
+    stored.hud = normalizeHud(stored.hud);
+    return stored.hud;
+}
+
+function writeHudState(patch) {
+    const stored = getStoredSettings();
+    stored.hud = normalizeHud({ ...normalizeHud(stored.hud), ...patch });
+    persistSettings();
+    return stored.hud;
+}
+
+/**
+ * What the status dot can honestly say.
+ *
+ * Only two things are known without spending a request: whether a URL is set,
+ * and whether ComfyUI answered within the cache window. "Connected" is never
+ * claimed on the strength of a URL alone.
+ */
+function hudConnection() {
+    const s = getSettings();
+    if (!s.comfyuiUrl) return { cls: 'bad', title: 'No ComfyUI URL set — open Settings → Server' };
+    if (isCacheValid(s)) return { cls: 'good', title: `ComfyUI answered recently: ${s.comfyuiUrl}` };
+    return { cls: 'unknown', title: `Not checked recently: ${s.comfyuiUrl}` };
+}
+
+/**
+ * A path safe to drop inside url('...') inside a style="" attribute.
+ *
+ * encodeURI leaves quotes alone, and a generated filename can carry one —
+ * which would end the attribute and let the rest of the path become markup.
+ */
+function cssUrl(url) {
+    return encodeURI(String(url || '')).replace(/'/g, '%27').replace(/"/g, '%22');
+}
+
+/** Keep what the user has typed across a re-render. */
+function readHudInputs(el) {
+    return {
+        mode: el.querySelector(`#${HUD_ID}-mode`)?.value || '',
+        character: el.querySelector(`#${HUD_ID}-char`)?.value || '',
+        freeText: el.querySelector(`#${HUD_ID}-text`)?.value || '',
+    };
+}
+
+function mountHud() {
+    if (!hudState().visible) {
+        document.getElementById(HUD_ID)?.remove();
+        return;
+    }
+    if (document.getElementById(HUD_ID)) {
+        renderHud();
+        return;
+    }
+    const el = document.createElement('div');
+    el.id = HUD_ID;
+    el.className = 'better-img-gen-hud';
+    document.body.appendChild(el);
+    renderHud();
+    window.addEventListener('resize', positionHud);
+}
+
+/**
+ * Put the rail where it was left, on screen.
+ *
+ * Called after every render and on resize: the stored offset outlives the
+ * window it was set in, and a rail parked off the bottom of a shorter window
+ * could not be dragged back.
+ */
+function positionHud() {
+    const el = document.getElementById(HUD_ID);
+    if (!el) return;
+    const state = hudState();
+    el.style.top = `${clampHudTop(state.top, el.offsetHeight, window.innerHeight)}px`;
+}
+
+function renderHud() {
+    const el = document.getElementById(HUD_ID);
+    if (!el || hudDragging) return;
+
+    const state = hudState();
+    // Importing settings can switch the rail off while it is on screen, and
+    // this is the one path every save goes through.
+    if (!state.visible) {
+        el.remove();
+        return;
+    }
+    const { config, linkedCard } = resolveConfigForChat();
+    const active = savedActiveConfig();
+    const stored = getStoredSettings();
+    const modes = config?.modes || [];
+    const kept = readHudInputs(el);
+    const conn = hudConnection();
+
+    // The select sets the *active* config. A card link overrides it for this
+    // chat only and never writes activeConfigId, so the two can disagree —
+    // the line under the select is what says which one will actually run.
+    const configOptions = (stored.configs || []).map(c =>
+        `<option value="${escapeHtml(c.id)}"${c.id === active?.id ? ' selected' : ''}>${escapeHtml(c.name)}</option>`,
+    ).join('');
+
+    const selectedMode = modes.some(m => m.id === kept.mode) ? kept.mode : (modes[0]?.id || '');
+    const modeOptions = modes.map(m =>
+        `<option value="${escapeHtml(m.id)}"${m.id === selectedMode ? ' selected' : ''}>${escapeHtml(m.name)}</option>`,
+    ).join('');
+
+    const recent = recentImages(getContext()?.chat, BETTERIMGGEN_MESSAGE_FLAG, 3);
+    const recentHtml = recent.length
+        ? recent.map(r => `<div class="better-img-gen-hud-recent-item" data-hud-message="${r.messageId}"
+                                title="${escapeHtml(r.title || 'Open in the workbench')}"
+                                style="background-image:url('${cssUrl(r.url)}')"></div>`).join('')
+        : '<div class="better-img-gen-hud-empty">nothing generated here yet</div>';
+
+    el.dataset.side = state.side;
+    el.classList.toggle('open', state.open);
+
+    el.innerHTML = `
+        <div class="better-img-gen-hud-tab" id="${HUD_ID}-tab" title="Better Image Generation">
+            <span class="better-img-gen-hud-logo">◈</span>
+            <span class="better-img-gen-hud-vtext">IMAGE GEN</span>
+            <span class="better-img-gen-hud-grip" id="${HUD_ID}-grip" title="Drag to move">⠿</span>
+        </div>
+        <div class="better-img-gen-hud-body">
+            <div class="better-img-gen-hud-head">
+                <span class="better-img-gen-hud-dot ${conn.cls}" title="${escapeHtml(conn.title)}">●</span>
+                <span class="better-img-gen-hud-name" title="${escapeHtml(config?.dialect || '')}">${escapeHtml(config?.name || '—')}</span>
+                <button class="better-img-gen-btn better-img-gen-btn-small" id="${HUD_ID}-close" title="Collapse">✕</button>
+            </div>
+
+            <div class="better-img-gen-field">
+                <label>Active config</label>
+                <select class="better-img-gen-select" id="${HUD_ID}-cfg">${configOptions}</select>
+            </div>
+            ${linkedCard ? `<div class="better-img-gen-hud-linked">
+                ● “${escapeHtml(linkedCard.name || linkedCard.avatar)}” is linked to
+                <b>${escapeHtml(config?.name || '')}</b> — that runs here, whatever is active.
+            </div>` : ''}
+
+            <div class="better-img-gen-field">
+                <label>Mode</label>
+                <select class="better-img-gen-select" id="${HUD_ID}-mode">${modeOptions}</select>
+            </div>
+            <div class="better-img-gen-field" data-hud-needs="character" hidden>
+                <label>Character name</label>
+                <input type="text" class="better-img-gen-input" id="${HUD_ID}-char"
+                       value="${escapeHtml(kept.character)}" placeholder="Who?">
+            </div>
+            <div class="better-img-gen-field" data-hud-needs="freeText" hidden>
+                <label>Prompt</label>
+                <textarea class="better-img-gen-textarea" id="${HUD_ID}-text" rows="2"
+                          placeholder="What should it draw?">${escapeHtml(kept.freeText)}</textarea>
+            </div>
+
+            <button class="better-img-gen-btn better-img-gen-btn-primary better-img-gen-hud-gen"
+                    id="${HUD_ID}-gen">▶ Generate</button>
+
+            <div class="better-img-gen-hud-prog" id="${HUD_ID}-prog" hidden>
+                <div class="better-img-gen-hud-prog-label">
+                    <span id="${HUD_ID}-prog-text"></span><span id="${HUD_ID}-prog-pct"></span>
+                </div>
+                <div class="better-img-gen-hud-prog-bar"><i id="${HUD_ID}-prog-fill"></i></div>
+            </div>
+
+            <div class="better-img-gen-hud-section">Recent</div>
+            <div class="better-img-gen-hud-recent">${recentHtml}</div>
+
+            <div class="better-img-gen-hud-actions">
+                <button class="better-img-gen-btn" id="${HUD_ID}-settings">⚙ Settings</button>
+                <button class="better-img-gen-btn" id="${HUD_ID}-tags">🤖 Tags</button>
+            </div>
+        </div>
+    `;
+
+    wireHud(el, modes);
+    syncHudMode(el, modes);
+    renderHudProgress();
+    positionHud();
+}
+
+function wireHud(el, modes) {
+    const tab = el.querySelector(`#${HUD_ID}-tab`);
+    tab.addEventListener('click', (e) => {
+        // The grip moves the rail; only the rest of the tab opens it.
+        if (e.target.closest(`#${HUD_ID}-grip`)) return;
+        writeHudState({ open: !hudState().open });
+    });
+    el.querySelector(`#${HUD_ID}-close`).addEventListener('click', () => writeHudState({ open: false }));
+
+    el.querySelector(`#${HUD_ID}-cfg`).addEventListener('change', (e) => {
+        const stored = getStoredSettings();
+        if (!stored.configs.some(c => c.id === e.target.value)) return;
+        stored.activeConfigId = e.target.value;
+        persistSettings();
+        toastr.info(`Active config: ${savedActiveConfig()?.name || ''}`);
+    });
+
+    el.querySelector(`#${HUD_ID}-mode`).addEventListener('change', () => syncHudMode(el, modes));
+    el.querySelector(`#${HUD_ID}-gen`).addEventListener('click', hudGenerate);
+    el.querySelector(`#${HUD_ID}-settings`).addEventListener('click', openSettingsModal);
+    el.querySelector(`#${HUD_ID}-tags`).addEventListener('click', () => openTagGenerationDialog());
+
+    el.querySelector('.better-img-gen-hud-recent').addEventListener('click', (e) => {
+        const item = e.target.closest('[data-hud-message]');
+        if (!item) return;
+        const id = Number(item.dataset.hudMessage);
+        if (Number.isInteger(id)) openImageWorkbench(id);
+    });
+
+    el.querySelector(`#${HUD_ID}-grip`).addEventListener('mousedown', startHudDrag);
+}
+
+/** Show the one extra input the selected mode needs, and nothing else. */
+function syncHudMode(el, modes) {
+    const id = el.querySelector(`#${HUD_ID}-mode`)?.value;
+    const kind = modeInputKind(modes.find(m => m.id === id));
+    el.querySelectorAll('[data-hud-needs]').forEach((field) => {
+        field.hidden = field.dataset.hudNeeds !== kind;
+    });
+}
+
+async function hudGenerate() {
+    const el = document.getElementById(HUD_ID);
+    if (!el) return;
+
+    // Resolved now, not when the rail was drawn: it is always open, so the
+    // chat may have changed under it since.
+    const { config } = resolveConfigForChat();
+    const mode = (config?.modes || []).find(m => m.id === el.querySelector(`#${HUD_ID}-mode`)?.value);
+    if (!mode) {
+        toastr.warning('That mode no longer exists — pick another.');
+        renderHud();
+        return;
+    }
+
+    const inputs = {
+        characterName: mode.needsCharacter ? (el.querySelector(`#${HUD_ID}-char`)?.value || '') : '',
+        freeText: mode.needsFreeText ? (el.querySelector(`#${HUD_ID}-text`)?.value || '') : '',
+    };
+    const missing = missingModeInput(mode, inputs);
+    if (missing) {
+        toastr.warning(missing);
+        return;
+    }
+
+    await generateImage(mode.id, inputs, config?.id || null);
+    renderHud();
+}
+
+/**
+ * Report where a generation has got to.
+ *
+ * Called from generateImage at its real boundaries. ComfyUI is polled through
+ * /history rather than its progress socket, so there is no step count to show
+ * — the bar moves on stage changes only, and never claims a percentage it
+ * cannot stand behind.
+ *
+ * @param {string|null} stage A GEN_STAGES id, or null when nothing is running
+ */
+function setGenStage(stage) {
+    hudStage = stage;
+    renderHudProgress();
+}
+
+function renderHudProgress() {
+    const el = document.getElementById(HUD_ID);
+    if (!el) return;
+    const wrap = el.querySelector(`#${HUD_ID}-prog`);
+    const button = el.querySelector(`#${HUD_ID}-gen`);
+    if (!wrap || !button) return;
+
+    const view = stageView(hudStage);
+    button.disabled = isGenerationRunning;
+    button.textContent = isGenerationRunning ? '… working' : '▶ Generate';
+    wrap.hidden = !view;
+    if (!view) return;
+
+    el.querySelector(`#${HUD_ID}-prog-text`).textContent = view.label;
+    el.querySelector(`#${HUD_ID}-prog-pct`).textContent = `${view.percent}%`;
+    el.querySelector(`#${HUD_ID}-prog-fill`).style.width = `${view.percent}%`;
+}
+
+/** Drag the rail up and down its edge, and across to the other one. */
+function startHudDrag(event) {
+    const el = document.getElementById(HUD_ID);
+    if (!el) return;
+    event.preventDefault();
+
+    hudDragging = true;
+    el.classList.add('dragging');
+    const offsetY = event.clientY - el.getBoundingClientRect().top;
+
+    const onMove = (e) => {
+        el.style.top = `${clampHudTop(e.clientY - offsetY, el.offsetHeight, window.innerHeight)}px`;
+        el.dataset.side = hudSideFromDrop(e.clientX, window.innerWidth);
+    };
+    const onUp = (e) => {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        el.classList.remove('dragging');
+        hudDragging = false;
+        writeHudState({
+            top: clampHudTop(e.clientY - offsetY, el.offsetHeight, window.innerHeight),
+            side: hudSideFromDrop(e.clientX, window.innerWidth),
+        });
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
 }
 
 // ── Event Listeners ───────────────────────────────────────
@@ -440,6 +794,22 @@ function registerEventListeners() {
         context.eventSource.on(swipeEvent, onImageSwiped);
     } else {
         console.warn('[BetterImgGen] IMAGE_SWIPED unavailable — swiping an image will not regenerate it.');
+    }
+
+    // A different chat can mean a different linked config and a different set
+    // of recent images, so the rail is redrawn with it. Older hosts without
+    // the event keep a rail that is merely one chat stale.
+    const chatEvent = context?.eventTypes?.CHAT_CHANGED;
+    if (context?.eventSource && chatEvent) {
+        context.eventSource.on(chatEvent, () => {
+            try {
+                renderHud();
+            } catch (err) {
+                console.error('[BetterImgGen] Quick bar refresh failed:', err);
+            }
+        });
+    } else {
+        console.warn('[BetterImgGen] CHAT_CHANGED unavailable — the quick bar will not follow chat switches.');
     }
 
     // The Edit button on our images. Delegated, because the host rebuilds
@@ -3265,6 +3635,7 @@ async function generateImage(modeId, inputs = {}, configId = null) {
 
     isGenerationRunning = true;
     toastr.info('Generating...');
+    setGenStage('prompt');
 
     try {
         // 1. Pass 1: fill [[loras]] / [[CharacterName]] / [[prompt]], add chat
@@ -3282,6 +3653,7 @@ async function generateImage(modeId, inputs = {}, configId = null) {
 
         // 3. Passes 2 and 3: character tags (tags dialect only), then style prefix.
         // Done before the editor so the user sees resolved tags, not [[Name]].
+        setGenStage('tags');
         const { prompt: finalPrompt, unmatched, fired } = assemblePositivePrompt(sdPrompt, {
             characters: getCharacters(),
             dialect: config.dialect,
@@ -3313,9 +3685,11 @@ async function generateImage(modeId, inputs = {}, configId = null) {
         }
 
         // 5. Render it: LoRA matching, workflow, ComfyUI, stored image
+        setGenStage('render');
         const result = await renderPromptToImage(sdPrompt, s, { configId: config?.id || null, characterRows });
 
         // 6. Post it to chat as a native media message
+        setGenStage('post');
         await postImageToChat(result);
 
         // 7. Store in generation history for swiping
@@ -3332,6 +3706,7 @@ async function generateImage(modeId, inputs = {}, configId = null) {
         console.error('[BetterImgGen]', err);
     } finally {
         isGenerationRunning = false;
+        setGenStage(null);
     }
 }
 

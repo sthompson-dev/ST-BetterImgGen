@@ -12,9 +12,11 @@
 //   Trigger = { id, model, on, bases, keywords, useWhen, sm, sc, linked, triggers }
 //   configLinks = { "<card avatar filename>": { configId, label } }
 //   loraLabels  = { "<lora filename>": "<the nickname the user gave it>" }
+//   hud         = { visible, open, top, side }   (the edge rail's own state)
 // ============================================================
 
 import { normalizeConfigLinks, pruneConfigLinks } from './config-links.js';
+import { DEFAULT_HUD, normalizeHud } from './hud-state.js';
 
 export const SETTINGS_VERSION = 3;
 
@@ -121,6 +123,10 @@ const DEFAULT_MODE_TEXTS = {
 const UNIVERSAL_DEFAULTS = {
     comfyuiUrl: '',
     editBeforeGenerate: false,
+
+    // Where the quick bar is parked and whether it is open. Universal, not
+    // per config: it is a property of the window, not of what you generate.
+    hud: { ...DEFAULT_HUD },
 
     // Prompt template library. Loading a template into a mode copies its text.
     promptTemplates: [
@@ -697,6 +703,7 @@ export function normalizeSettings(input) {
         .map(t => ({ ...t, id: typeof t.id === 'string' && t.id ? t.id : makeId('tpl') }));
     raw.characterTags = normalizeCharacters(raw.characterTags);
     raw.loraLabels = normalizeLoraLabels(raw.loraLabels);
+    raw.hud = normalizeHud(raw.hud);
     raw.triggerLoras = (Array.isArray(raw.triggerLoras) ? raw.triggerLoras : [])
         .filter(isPlainObject).map(normalizeTriggerLora);
 
