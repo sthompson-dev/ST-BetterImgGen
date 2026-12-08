@@ -2371,3 +2371,216 @@ select.better-img-gen-base-add {
         width: 200px;
     }
 }
+
+/* ── Characters: the cards they appear on ───────────────── */
+
+.better-img-gen-char-card .better-img-gen-card-header {
+    gap: 8px;
+    justify-content: flex-start;
+}
+
+.better-img-gen-char-card .better-img-gen-card-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* The cards a character is on, read without opening their card. */
+.better-img-gen-char-pips {
+    display: flex;
+    gap: 3px;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-char-pip {
+    position: relative;
+    width: 16px;
+    height: 16px;
+    border-radius: 2px;
+    overflow: hidden;
+    background: #5a4a3a;
+    color: #f0dcc0;
+    font-size: 9px;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.better-img-gen-char-pip img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.better-img-gen-char-pip.none,
+.better-img-gen-char-pip.missing {
+    background: none;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+    font-weight: normal;
+}
+
+.better-img-gen-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+.better-img-gen-card-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 4px 2px 2px;
+    background: #2f2a26;
+    border: 1px solid #5a4a3a;
+    border-radius: 12px;
+    font-size: 11px;
+}
+
+.better-img-gen-card-chip .n {
+    color: #d4c4a8;
+    padding-right: 2px;
+}
+
+.better-img-gen-card-chip.here {
+    background: #3a2d1f;
+    border-color: #e08a4e;
+}
+
+.better-img-gen-card-chip.here .n {
+    color: #e08a4e;
+}
+
+.better-img-gen-chip-x {
+    background: none;
+    border: none;
+    color: #8a7a60;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 3px;
+    cursor: pointer;
+}
+
+.better-img-gen-chip-x:hover {
+    color: #f0dcc0;
+}
+
+.better-img-gen-char-linkrow {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+/* The section for the chat that is open. */
+.better-img-gen-char-here {
+    border: 1px solid #5a4028;
+    border-radius: 3px;
+    background: #241f1a;
+    padding: 10px 11px;
+    margin-bottom: 12px;
+}
+
+.better-img-gen-char-here-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 9px;
+}
+
+.better-img-gen-char-here-head .lbl {
+    font-size: 11px;
+    color: #e08a4e;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.better-img-gen-char-here .better-img-gen-notice {
+    margin-bottom: 0;
+}
+
+.better-img-gen-char-here .better-img-gen-card:last-child {
+    margin-bottom: 0;
+}
+
+/* The collapsed list of everyone who is not on the open card. */
+.better-img-gen-disclose {
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    background: #231f1c;
+}
+
+.better-img-gen-disclose-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 11px;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s;
+}
+
+.better-img-gen-disclose-head:hover {
+    background: #3d3530;
+}
+
+.better-img-gen-disclose-head .lbl {
+    color: #f0dcc0;
+    font-size: 12px;
+}
+
+.better-img-gen-disclose-head .n {
+    color: #8a7a60;
+    font-size: 12px;
+}
+
+.better-img-gen-disclose.open .better-img-gen-disclose-head {
+    border-bottom: 1px solid #3d3530;
+}
+
+.better-img-gen-disclose.open .better-img-gen-card-toggle {
+    transform: rotate(90deg);
+}
+
+.better-img-gen-disclose-body {
+    display: none;
+    padding: 10px 11px 11px;
+}
+
+.better-img-gen-disclose.open .better-img-gen-disclose-body {
+    display: block;
+}
+
+/* One group per card inside that list. */
+.better-img-gen-char-group {
+    margin-bottom: 12px;
+}
+
+.better-img-gen-char-group:last-child {
+    margin-bottom: 0;
+}
+
+.better-img-gen-char-group-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    color: #8a7a60;
+}
+
+.better-img-gen-char-group-head .n {
+    color: #f0dcc0;
+}
+
+.better-img-gen-char-group-head.none {
+    border-top: 1px dashed #5a4a3a;
+    padding-top: 10px;
+}

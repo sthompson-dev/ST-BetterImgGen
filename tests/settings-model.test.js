@@ -103,11 +103,9 @@ test('universal values stay at the top level untouched', () => {
         'cachedModels', 'cachedSamplers', 'cachedSchedulers', 'cachedLoRAs', 'cacheTimestamp']) {
         assert.deepEqual(settings[key], v1[key], key);
     }
-    // A character is a record now, not a bare tag string, and the string it
-    // used to be is read as that record's tags.
-    assert.deepEqual(settings.characterTags.Celeste, {
-        tags: 'blue hair, green eyes', model: '', keyword: '', on: true, bases: [], sm: 1, sc: 1, linked: true,
-    });
+    // Except the character store: v4 keys characters to the cards they appear
+    // on, which v1 data cannot say, so it is emptied rather than carried.
+    assert.deepEqual(settings.characterTags, {});
     assert.deepEqual(settings.promptTemplates.map(t => t.instruction), v1.promptTemplates.map(t => t.instruction));
     assert.ok(settings.promptTemplates.every(t => typeof t.id === 'string' && t.id), 'templates get stable ids');
 });
@@ -450,8 +448,18 @@ test('a stack row works out how it fires from origin, or from a recorded mode', 
 
 test('a stored tag string reads as a record with those tags', () => {
     assert.deepEqual(normalizeCharacter('blue hair'), {
-        tags: 'blue hair', model: '', keyword: '', on: true, bases: [], sm: 1, sc: 1, linked: true,
+        tags: 'blue hair', model: '', keyword: '', on: true, bases: [], sm: 1, sc: 1, linked: true, cards: [],
     });
+});
+
+test('cards are trimmed, de-duplicated, and kept in the order they were linked', () => {
+    const c = normalizeCharacter({ cards: [' b.png ', 'a.png', 'b.png', '', null, 'a.png'] });
+    assert.deepEqual(c.cards, ['b.png', 'a.png']);
+});
+
+test('a record with no cards is on no card, not broken', () => {
+    assert.deepEqual(normalizeCharacter({ tags: 'x' }).cards, []);
+    assert.deepEqual(normalizeCharacter({ cards: 'celeste.png' }).cards, []);
 });
 
 test('an absent record is a usable empty one', () => {
@@ -517,6 +525,65 @@ test('withLoraLabel sets, replaces and clears one entry without touching the res
         { 'a.safetensors': 'Alpha', 'b.safetensors': 'Beta', 'c.safetensors': 'Gamma' });
     // The input is left as it was: the caller assigns the result.
     assert.deepEqual(before, { 'a.safetensors': 'Alpha', 'b.safetensors': 'Beta' });
+});
+
+// ── v3 → v4: the character store is emptied ───────────────
+
+test('v3 characters are cleared, and how many is reported', () => {
+    const { settings, clearedCharacters } = normalizeSettings({
+        _version: 3,
+        characterTags: {
+            Celeste: { tags: 'blue hair', model: 'c.safetensors' },
+            Marcus: { tags: 'bald' },
+        },
+        configs: [createConfig({ name: 'A' })],
+        triggerLoras: [],
+    });
+    assert.equal(clearedCharacters, 2);
+    assert.deepEqual(settings.characterTags, {});
+    assert.equal(settings._version, SETTINGS_VERSION);
+});
+
+test('v4 characters are left alone, and nothing is reported', () => {
+    const { settings, clearedCharacters } = normalizeSettings({
+        _version: 4,
+        characterTags: { Celeste: { tags: 'blue hair', cards: ['celeste.png'] } },
+        configs: [createConfig({ name: 'A' })],
+        triggerLoras: [],
+    });
+    assert.equal(clearedCharacters, 0);
+    assert.deepEqual(settings.characterTags.Celeste.cards, ['celeste.png']);
+});
+
+test('an export that lost _version is still recognised as v4 by its cards lists', () => {
+    const exported = normalizeSettings({
+        _version: 3,
+        characterTags: {},
+        configs: [createConfig({ name: 'A' })],
+        triggerLoras: [],
+    }).settings;
+    exported.characterTags = { Celeste: { tags: 'blue hair', cards: ['celeste.png'] } };
+    delete exported._version;
+
+    const { settings, clearedCharacters } = normalizeSettings(exported);
+    assert.equal(clearedCharacters, 0, 'v4 data is not wiped a second time');
+    assert.deepEqual(settings.characterTags.Celeste.cards, ['celeste.png']);
+});
+
+test('an empty character store is never reported as a migration', () => {
+    const { clearedCharacters } = normalizeSettings({
+        _version: 3,
+        characterTags: {},
+        configs: [createConfig({ name: 'A' })],
+        triggerLoras: [],
+    });
+    assert.equal(clearedCharacters, 0);
+});
+
+test('a fresh install has an empty character store and reports nothing', () => {
+    const { settings, clearedCharacters } = normalizeSettings({});
+    assert.deepEqual(settings.characterTags, {});
+    assert.equal(clearedCharacters, 0);
 });
 
 test('a store that predates nicknames gets an empty map, not undefined', () => {

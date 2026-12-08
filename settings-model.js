@@ -4,12 +4,13 @@
 // Pure module, no SillyTavern imports, so the shape and the v1 → v2
 // migration can be tested with `node --test tests/`.
 //
-// Stored shape (v3):
-//   { _version: 3, <universal keys>, activeConfigId, configs: [Config], triggerLoras: [Trigger] }
+// Stored shape (v4):
+//   { _version: 4, <universal keys>, activeConfigId, configs: [Config], triggerLoras: [Trigger] }
 //   Config  = { id, name, dialect: 'tags' | 'prose', <per-config keys>, modes: [Mode] }
 //   Mode    = { id, name, instruction, fixedKey, needsCharacter, needsFreeText, usesChatContext }
 //   Style   = { id, model, on, sm, sc, linked, triggers }            (config.loraRules)
 //   Trigger = { id, model, on, bases, keywords, useWhen, sm, sc, linked, triggers }
+//   Char    = { tags, model, keyword, on, bases, sm, sc, linked, cards }  (characterTags)
 //   configLinks = { "<card avatar filename>": { configId, label } }
 //   loraLabels  = { "<lora filename>": "<the nickname the user gave it>" }
 //   hud         = { visible, open, top, side }   (the edge rail's own state)
@@ -18,7 +19,7 @@
 import { normalizeConfigLinks, pruneConfigLinks } from './config-links.js';
 import { DEFAULT_HUD, normalizeHud } from './hud-state.js';
 
-export const SETTINGS_VERSION = 3;
+export const SETTINGS_VERSION = 4;
 
 export const DIALECTS = ['tags', 'prose'];
 
@@ -355,8 +356,14 @@ export function normalizeStackRow(input) {
 // nowhere else. `bases` gates it exactly as it gates a trigger LoRA: a LoRA
 // trained for Illustrious has no business loading onto a Pony checkpoint.
 //
-// Until this existed a record was the tag string itself, so a string is read
-// as `{ tags }` and every stored map upgrades on load without a version bump.
+// `cards` is which character cards they appear on, as avatar filenames —
+// the same key configLinks uses, and for the same reasons. It decides where
+// they are listed in the Characters panel and nothing else: `[[Name]]` still
+// matches by name in any chat, and their LoRA still fires there.
+//
+// A record arriving as a bare string is read as `{ tags }`. Nothing stored
+// reaches that path any more — v3 data has its character store emptied on load
+// — but a hand-written settings file can still say it.
 
 /** Bring one stored character up to the current shape. */
 export function normalizeCharacter(input) {
@@ -376,7 +383,25 @@ export function normalizeCharacter(input) {
         sm,
         sc,
         linked: raw.linked === undefined ? sm === sc : raw.linked !== false && sm === sc,
+        cards: normalizeCardList(raw.cards),
     };
+}
+
+/**
+ * The cards a character appears on: avatar filenames, trimmed, duplicates
+ * dropped, the order they were linked in kept.
+ *
+ * Not sorted into library order, because the library's order is the host's and
+ * changes under us — a list that reordered itself when a card was imported
+ * would look like an edit the user did not make.
+ */
+function normalizeCardList(input) {
+    const out = [];
+    for (const value of (Array.isArray(input) ? input : [])) {
+        const avatar = String(value == null ? '' : value).trim();
+        if (avatar && !out.includes(avatar)) out.push(avatar);
+    }
+    return out;
 }
 
 /** Bring the whole stored map up to the current shape, names trimmed. */
@@ -580,6 +605,20 @@ function isV3(raw) {
 }
 
 /**
+ * v4 data, including an export that dropped `_version`: every stored character
+ * is a record carrying the `cards` list, which is the field v4 added.
+ *
+ * An empty store passes as well. It has nothing to clear either way, and
+ * answering "not v4" for a fresh install would report a migration that moved
+ * nothing.
+ */
+function isV4(raw) {
+    if (typeof raw._version === 'number' && raw._version >= 4) return true;
+    if (!isPlainObject(raw.characterTags)) return false;
+    return Object.values(raw.characterTags).every(c => isPlainObject(c) && Array.isArray(c.cards));
+}
+
+/**
  * One v2 row, read the way v2 read it: `mode` explicit, or inferred from the
  * presence of keywords for rows stored before `mode` existed. Only the
  * migration needs this — after it, nothing has a mode.
@@ -651,6 +690,29 @@ function migrateV2(raw) {
 }
 
 /**
+ * v3 → v4: empty the character store.
+ *
+ * From v4 a character belongs to the cards they appear on, and a v3 record
+ * knows nothing about that. Carrying them across would land every one of them
+ * in the "not linked to any card" group, leaving the user to sort out a list
+ * that is longer the longer they have used the extension — and the tags are
+ * cheap to make again from the card they came from.
+ *
+ * Agreed with the user before it was written. Not a decision to repeat
+ * lightly: it is the one migration here that destroys data rather than moving
+ * it, and a character's LoRA choice goes with it, which no generator can
+ * rebuild.
+ *
+ * @returns {number} how many were cleared, for the caller to report. Silent
+ *   would be indistinguishable from the settings having been lost.
+ */
+function migrateV3(raw) {
+    const cleared = isPlainObject(raw.characterTags) ? Object.keys(raw.characterTags).length : 0;
+    raw.characterTags = {};
+    return cleared;
+}
+
+/**
  * Q12: build one config named `Default` from the flat v1 per-config values,
  * point `activeConfigId` at it, delete the consumed flat keys. Runs before the
  * default merge, which would otherwise strand the user's values beside an
@@ -670,17 +732,19 @@ function migrateV1(raw) {
 }
 
 /**
- * Turn whatever is stored (nothing, v1, v2 or v3) into valid v3 settings.
+ * Turn whatever is stored (nothing, v1, v2, v3 or v4) into valid v4 settings.
  * Never mutates its input.
  *
  * `migrated` is true when v1 data was converted into named configs.
  * `splitLoras` is the v2 → v3 report, or null when there was nothing to split.
+ * `clearedCharacters` is how many characters the v3 → v4 step emptied out.
  */
 export function normalizeSettings(input) {
     const hasData = isPlainObject(input) && Object.keys(input).length > 0;
     const raw = hasData ? clone(input) : {};
     let migrated = false;
     let splitLoras = null;
+    let clearedCharacters = 0;
 
     if (hasData && !isV3(raw)) {
         if (!isV2(raw)) {
@@ -689,6 +753,9 @@ export function normalizeSettings(input) {
         }
         splitLoras = migrateV2(raw);
     }
+    // After the v2 split, so data coming all the way from v1 passes through
+    // here too, and before the defaults below put an empty store in place.
+    if (hasData && !isV4(raw)) clearedCharacters = migrateV3(raw);
 
     // Universal defaults for missing keys.
     for (const [key, value] of Object.entries(UNIVERSAL_DEFAULTS)) {
@@ -722,7 +789,7 @@ export function normalizeSettings(input) {
     ).links;
 
     raw._version = SETTINGS_VERSION;
-    return { settings: raw, migrated, splitLoras };
+    return { settings: raw, migrated, splitLoras, clearedCharacters };
 }
 
 // ── Access ────────────────────────────────────────────────

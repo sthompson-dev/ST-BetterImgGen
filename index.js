@@ -180,7 +180,19 @@ function persistSettings() {
  * localStorage, since migration is one-way.
  */
 function installSettings(input) {
-    const { settings, migrated, splitLoras } = normalizeSettings(input);
+    const { settings, migrated, splitLoras, clearedCharacters } = normalizeSettings(input);
+    // The v3 → v4 wipe. Characters are keyed to cards from v4 and a v3 record
+    // could not say which, so the store starts again. Announced because the
+    // alternative is a user opening the panel to an empty list and concluding
+    // their settings were lost.
+    if (clearedCharacters) {
+        const message = `${clearedCharacters} stored character${clearedCharacters === 1 ? '' : 's'} `
+            + `cleared. Characters are now kept against the cards they appear on, which the old records had `
+            + `no room for. Add them again under 👤 Characters — with a chat open they link themselves.`;
+        console.log(`[BetterImgGen] ${message}`);
+        // toastr is not loaded when this runs at module scope on a cold start.
+        setTimeout(() => globalThis.toastr?.info(message, 'Character tags reset', { timeOut: 15000 }), 0);
+    }
     // Q25: moving a keyword row out of a config, and merging two configs' rows
     // into one, changes what the user set up. Said out loud, once, rather than
     // left for them to find.
@@ -391,7 +403,7 @@ function addToWandMenu(retries = 40) {
 }
 
 /**
- * Show a dialog with the three main actions (Configure, Character Tags, Generate Portraits).
+ * Show a dialog with the three main actions (Configure, Characters, Generate Portraits).
  * This avoids fighting ST's wand menu rendering which strips injected .extension_container divs.
  */
 function showWandMenuDialog() {
@@ -402,7 +414,7 @@ function showWandMenuDialog() {
                     ⚙ Configure
                 </button>
                 <button class="menu-button" id="bimg-wand-char-tags" style="padding:10px;font-size:14px;text-align:left;">
-                    🤖 Character Tags
+                    👤 Characters
                 </button>
                 <button class="menu-button" id="bimg-wand-portraits" style="padding:10px;font-size:14px;text-align:left;">
                     🎨 Generate Image
@@ -797,8 +809,11 @@ function registerEventListeners() {
     }
 
     // A different chat can mean a different linked config and a different set
-    // of recent images, so the rail is redrawn with it. Older hosts without
-    // the event keep a rail that is merely one chat stale.
+    // of recent images, so the rail is redrawn with it. The Characters panel
+    // follows too: which characters belong to the chat is the whole of how it
+    // is sorted, so a panel left open across a switch would be sorted by a
+    // card that is no longer in play. Older hosts without the event keep both
+    // merely one chat stale.
     const chatEvent = context?.eventTypes?.CHAT_CHANGED;
     if (context?.eventSource && chatEvent) {
         context.eventSource.on(chatEvent, () => {
@@ -807,9 +822,15 @@ function registerEventListeners() {
             } catch (err) {
                 console.error('[BetterImgGen] Quick bar refresh failed:', err);
             }
+            try {
+                refreshCharactersPanel();
+            } catch (err) {
+                console.error('[BetterImgGen] Characters panel refresh failed:', err);
+            }
         });
     } else {
-        console.warn('[BetterImgGen] CHAT_CHANGED unavailable — the quick bar will not follow chat switches.');
+        console.warn('[BetterImgGen] CHAT_CHANGED unavailable — the quick bar and the Characters panel '
+            + 'will not follow chat switches.');
     }
 
     // The Edit button on our images. Delegated, because the host rebuilds
@@ -2959,7 +2980,7 @@ function workbenchSaveCharacter() {
         patch.sc = loraClipStrength(row);
         patch.linked = !!row.linked;
     }
-    saveCharacter(name, patch);
+    saveCharacter(name, { ...patch, ...linkPatchForNew(name) });
 
     // The panel behind this screen is showing the old values in its own card.
     refreshCharactersPanel();
@@ -3845,7 +3866,9 @@ function openTagGenerationDialog(presetName = '') {
                 return;
             }
 
-            saveCharacter(charName, { tags: trimmedTags });
+            // A character the generator has just invented is linked to the
+            // chat it was read out of — that is the card they came from.
+            saveCharacter(charName, { tags: trimmedTags, ...linkPatchForNew(charName) });
             refreshCharactersPanel();
             toastr.success(`Tags generated for ${charName}`);
             dlg.dialog('close');
@@ -4887,6 +4910,63 @@ function refreshCharactersPanel() {
     wireCharacterPanelEvents();
 }
 
+/**
+ * Rebuild the panel and bring one character's card back on screen, opening
+ * whichever of the two lists they are now in.
+ *
+ * Linking a card can move a character between the lists, and so can switching
+ * chats, so where to look is worked out from the record rather than assumed.
+ */
+function revealCharacter(name) {
+    const open = new Set(activeCardRows().map(row => row.avatar));
+    if (!open.size || !characterIsHere(getCharacter(name), open)) charactersListOpen = true;
+    refreshCharactersPanel();
+    const card = document.querySelector(
+        `#better-img-gen-panel-characters .better-img-gen-card[data-char-name="${CSS.escape(name)}"]`);
+    card?.classList.add('expanded');
+    card?.scrollIntoView({ block: 'nearest' });
+}
+
+/** Put a character on a card, keeping the order they were linked in. */
+function linkCharacterCard(name, avatar) {
+    const { cards } = getCharacter(name);
+    if (!avatar || cards.includes(avatar)) return;
+    saveCharacter(name, { cards: [...cards, avatar] });
+    revealCharacter(name);
+}
+
+/**
+ * The cards a character created right now belongs to: the ones in play, and
+ * only when the character is new.
+ *
+ * Linking an existing one again would undo a deliberate unlink, which the user
+ * would then have no way to make stick.
+ */
+function linkPatchForNew(name) {
+    if (getCharacters()[name]) return {};
+    const cards = activeCardRows().map(row => row.avatar);
+    return cards.length ? { cards } : {};
+}
+
+/**
+ * Ask for a name and open the new character's card. Linked to the chat's cards
+ * if one is open, which is what keeps the two lists from needing a sort-out
+ * later on.
+ */
+function promptForCharacter() {
+    const typed = window.prompt('Character name, spelled as the LLM will write it in [[brackets]]:');
+    const name = String(typed || '').trim();
+    if (!name) return;
+    const existing = Object.keys(getCharacters()).find(n => n.toLowerCase() === name.toLowerCase());
+    if (existing) {
+        toastr.info(`${existing} is already in the list.`);
+        revealCharacter(existing);
+        return;
+    }
+    saveCharacter(name, linkPatchForNew(name));
+    revealCharacter(name);
+}
+
 function wireCharacterPanelEvents() {
     const panel = document.getElementById('better-img-gen-panel-characters');
     if (!panel) return;
@@ -4899,30 +4979,45 @@ function wireCharacterPanelEvents() {
 
     const cardName = (el) => el.closest('.better-img-gen-char-card').dataset.charName;
 
-    /** Reopen a card after a rebuild, and bring it into view. */
-    const reveal = (name) => {
-        const card = document.querySelector(
-            `#better-img-gen-panel-characters .better-img-gen-card[data-char-name="${CSS.escape(name)}"]`);
-        card?.classList.add('expanded');
-        card?.scrollIntoView({ block: 'nearest' });
-    };
-
     // A character can be made here, not only by generating tags for one. A
     // LoRA may be the whole of what is stored about them, and that character
     // would otherwise have no way into the list.
-    document.getElementById('better-img-gen-add-character')?.addEventListener('click', () => {
-        const typed = window.prompt('Character name, spelled as the LLM will write it in [[brackets]]:');
-        const name = String(typed || '').trim();
-        if (!name) return;
-        const existing = Object.keys(getCharacters()).find(n => n.toLowerCase() === name.toLowerCase());
-        if (existing) {
-            toastr.info(`${existing} is already in the list.`);
-            reveal(existing);
-            return;
-        }
-        saveCharacter(name, {});
-        refreshCharactersPanel();
-        reveal(name);
+    document.getElementById('better-img-gen-add-character')
+        ?.addEventListener('click', () => promptForCharacter());
+
+    // The same thing from inside the section, where the card it links to is
+    // already named on the button.
+    document.getElementById('better-img-gen-add-here')
+        ?.addEventListener('click', () => promptForCharacter());
+
+    // The collapsed list of everyone who is not on the open card.
+    panel.querySelector('#better-img-gen-char-rest .better-img-gen-disclose-head')
+        ?.addEventListener('click', () => {
+            charactersListOpen = !charactersListOpen;
+            refreshCharactersPanel();
+        });
+
+    // Character: link and unlink cards. All three commit immediately, like
+    // every other control in this panel.
+    panel.querySelectorAll('.better-img-gen-char-unlink').forEach(btn => {
+        btn.addEventListener('click', function (event) {
+            event.stopPropagation();
+            const name = cardName(this);
+            const avatar = this.dataset.avatar;
+            saveCharacter(name, { cards: getCharacter(name).cards.filter(a => a !== avatar) });
+            revealCharacter(name);
+        });
+    });
+    panel.querySelectorAll('.better-img-gen-char-link-here').forEach(btn => {
+        btn.addEventListener('click', function (event) {
+            event.stopPropagation();
+            linkCharacterCard(cardName(this), this.dataset.avatar);
+        });
+    });
+    panel.querySelectorAll('.better-img-gen-char-link-add').forEach(select => {
+        select.addEventListener('change', function () {
+            if (this.value) linkCharacterCard(cardName(this), this.value);
+        });
     });
 
     // Character: Save Tags. The tag box keeps its button — it is written in
@@ -4982,8 +5077,7 @@ function wireCharacterPanelEvents() {
             // arrives unable to load at all.
             const base = savedActiveConfig()?.baseModel;
             if (base && getCharacter(name).bases.length === 0) saveCharacter(name, { bases: [base] });
-            refreshCharactersPanel();
-            reveal(name);
+            revealCharacter(name);
         });
     });
 
@@ -6074,6 +6168,13 @@ function buildTemplatesPanel() {
 /** Characters whose empty LoRA slot the user has opened. UI state only. */
 const characterLoraSlots = new Set();
 
+/**
+ * Whether the "All other characters" list is open. Panel state rather than
+ * stored settings: it is about where the user is looking right now, and a
+ * rebuild would otherwise throw them out of it on every edit.
+ */
+let charactersListOpen = false;
+
 /** Header badges: what is stored, and whether the LoRA can load here. */
 function characterBadges(c, baseModel) {
     const hasTags = !!c.tags.trim();
@@ -6161,16 +6262,134 @@ function characterLoraBlock(name, c, s, baseModel) {
     `;
 }
 
-function buildCharacterCard(name, c, s, baseModel) {
+// ── Characters: the cards they appear on ──────────────────
+//
+// `cards` on a character record is a list of avatar filenames, the same key
+// Card Links uses. It decides where the character is listed in this panel and
+// nothing else — [[Name]] still matches by name in any chat.
+
+/** The cards in play for the open chat, as `{ avatar, name }` rows. */
+function activeCardRows() {
+    return getActiveCards(getContext())
+        .filter(card => card && typeof card.avatar === 'string' && card.avatar)
+        .map(card => ({ avatar: card.avatar, name: card.name || card.avatar }));
+}
+
+/** Is this character on any of the cards in play? */
+function characterIsHere(c, open) {
+    return c.cards.some(avatar => open.has(avatar));
+}
+
+/**
+ * Everything the panel needs to know about cards, worked out once per build.
+ * `getCardLibrary` walks the user's whole library, which can run to hundreds
+ * of cards, so it is not called per chip.
+ */
+function cardContext() {
+    const active = activeCardRows();
+    return {
+        library: new Map(getCardLibrary().map(row => [row.avatar, row])),
+        active,
+        open: new Set(active.map(row => row.avatar)),
+    };
+}
+
+/**
+ * A card's picture at pip size. Falls back to the initial if /thumbnail ever
+ * moves, and to a dashed box when the link points at a card that is not in the
+ * library any more.
+ */
+function cardPipHtml(avatar, library) {
+    const row = library.get(avatar);
+    if (!row) {
+        return `<span class="better-img-gen-char-pip missing"`
+            + ` title="${escapeHtml(avatar)} is not in your library">?</span>`;
+    }
+    const initial = escapeHtml(String(row.name || '?').trim().charAt(0).toUpperCase() || '?');
+    const src = `/thumbnail?type=avatar&file=${encodeURIComponent(row.avatar)}`;
+    return `<span class="better-img-gen-char-pip" title="${escapeHtml(row.name)}">${initial}`
+        + `<img src="${escapeHtml(src)}" alt="" onerror="this.remove()"></span>`;
+}
+
+/**
+ * The cards a character is on, in their card header. Shown collapsed so the
+ * link can be read without opening anything — which is the point of grouping
+ * the list by card at all.
+ */
+function characterPipsHtml(c, library) {
+    const inner = c.cards.length
+        ? c.cards.map(avatar => cardPipHtml(avatar, library)).join('')
+        : '<span class="better-img-gen-char-pip none" title="On no card">–</span>';
+    return `<span class="better-img-gen-char-pips">${inner}</span>`;
+}
+
+/** One removable chip per linked card, inside the character's own card. */
+function characterCardChipsHtml(c, ctx) {
+    if (!c.cards.length) {
+        return '<span class="better-img-gen-field-hint" style="margin:0;">'
+            + 'On no card yet, so they are listed under <b>All other characters</b>.</span>';
+    }
+    return c.cards.map(avatar => {
+        const row = ctx.library.get(avatar);
+        const label = row ? row.name : avatar;
+        return `<span class="better-img-gen-card-chip${ctx.open.has(avatar) ? ' here' : ''}">`
+            + cardPipHtml(avatar, ctx.library)
+            + `<span class="n">${escapeHtml(label)}</span>`
+            + `<button class="better-img-gen-chip-x better-img-gen-char-unlink"`
+            + ` data-avatar="${escapeHtml(avatar)}" title="Unlink ${escapeHtml(label)}">×</button></span>`;
+    }).join('');
+}
+
+/** The rest of the library, to link one more card from. */
+function characterLinkAddHtml(c, ctx) {
+    const free = [...ctx.library.values()].filter(row => !c.cards.includes(row.avatar));
+    if (!free.length) return '';
+    return '<select class="better-img-gen-select better-img-gen-char-link-add" style="width:190px;">'
+        + '<option value="">+ link a card…</option>'
+        + free.map(row => `<option value="${escapeHtml(row.avatar)}">${escapeHtml(row.name)}</option>`).join('')
+        + '</select>';
+}
+
+/**
+ * The Cards row: which cards this character appears on, and the one-click way
+ * to put them on the card being played right now, which is the common move.
+ */
+function characterCardsFieldHtml(name, c, ctx) {
+    const missing = ctx.active.filter(row => !c.cards.includes(row.avatar));
+    return `
+        <div class="better-img-gen-field" style="margin-bottom:8px;">
+            <label>Cards</label>
+            <div class="better-img-gen-char-linkrow">
+                <div class="better-img-gen-chips">${characterCardChipsHtml(c, ctx)}</div>
+                <span style="flex:1;"></span>
+                ${characterLinkAddHtml(c, ctx)}
+            </div>
+            ${missing.length ? `
+            <div class="better-img-gen-chips" style="margin-top:7px;">
+                ${missing.map(row => `
+                <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-char-link-here"
+                        data-avatar="${escapeHtml(row.avatar)}">🔗 Link to ${escapeHtml(row.name)}</button>`).join('')}
+            </div>` : ''}
+            <div class="better-img-gen-field-hint">
+                Which cards this character appears on. It decides where they show up in this list and nothing
+                else — <code>[[${escapeHtml(name)}]]</code> still matches by name in any chat, and their LoRA
+                still fires there.
+            </div>
+        </div>`;
+}
+
+function buildCharacterCard(name, c, s, baseModel, ctx) {
     const hasTags = !!c.tags.trim();
     return `
         <div class="better-img-gen-card better-img-gen-char-card" data-char-name="${escapeHtml(name)}">
             <div class="better-img-gen-card-header">
+                ${characterPipsHtml(c, ctx.library)}
                 <span class="better-img-gen-card-title">${escapeHtml(name)}</span>
                 ${characterBadges(c, baseModel)}
                 <span class="better-img-gen-card-toggle">▶</span>
             </div>
             <div class="better-img-gen-card-body">
+                ${characterCardsFieldHtml(name, c, ctx)}
                 <div class="better-img-gen-field" style="margin-bottom:8px;">
                     <label>SD Tags</label>
                     <textarea class="better-img-gen-textarea better-img-gen-char-tags" rows="4"
@@ -6198,6 +6417,92 @@ function buildCharacterCard(name, c, s, baseModel) {
     `;
 }
 
+/**
+ * The section for the chat that is open, built from every card in play — so a
+ * group chat lists all its members' characters at once, not just one card's.
+ *
+ * An empty section is still drawn. A section that vanished when nothing was
+ * linked would make the whole feature invisible to anyone who has not linked
+ * anything yet, which on a fresh v4 store is everyone.
+ */
+function charactersHereHtml(cardsHtml, ctx) {
+    const names = ctx.active.map(row => row.name).join(', ');
+    const title = ctx.active.length === 1
+        ? `In this chat · ${escapeHtml(ctx.active[0].name)}`
+        : `In this chat · ${ctx.active.length} cards`;
+    return `
+        <div class="better-img-gen-char-here">
+            <div class="better-img-gen-char-here-head">
+                <span class="lbl">${title}</span>
+                ${ctx.active.map(row => `<span class="better-img-gen-card-chip here">`
+                    + cardPipHtml(row.avatar, ctx.library)
+                    + `<span class="n">${escapeHtml(row.name)}</span></span>`).join('')}
+                <span style="flex:1;"></span>
+                <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-primary"
+                        id="better-img-gen-add-here">+ Add to this card</button>
+            </div>
+            ${cardsHtml || `
+            <div class="better-img-gen-notice">
+                Nothing is linked to ${escapeHtml(names)} yet. Open a character below and add the card, or use
+                <b>+ Add to this card</b> — a character added from here, or one the tag generator makes while
+                this chat is open, links itself.
+            </div>`}
+        </div>`;
+}
+
+/**
+ * Everything not on the open card, grouped by the card it belongs to, with the
+ * unlinked ones last.
+ *
+ * A character on two cards appears under both. The list is about the cards:
+ * picking one of the two would make the other card look empty when it is not.
+ */
+function charactersGroupedHtml(rest, ctx, card) {
+    const out = [];
+    const used = new Set();
+    for (const row of ctx.library.values()) {
+        if (ctx.open.has(row.avatar)) continue;
+        const mine = rest.filter(entry => entry.c.cards.includes(row.avatar));
+        if (!mine.length) continue;
+        mine.forEach(entry => used.add(entry.name));
+        out.push(`
+            <div class="better-img-gen-char-group">
+                <div class="better-img-gen-char-group-head">
+                    ${cardAvatarHtml(row)}
+                    <span class="n">${escapeHtml(row.name)}</span>
+                    <span class="f">${escapeHtml(row.avatar)}</span>
+                </div>
+                ${mine.map(card).join('')}
+            </div>`);
+    }
+    // Anything left: never linked, or linked to a card that has since gone.
+    const loose = rest.filter(entry => !used.has(entry.name));
+    if (loose.length) {
+        out.push(`
+            <div class="better-img-gen-char-group">
+                <div class="better-img-gen-char-group-head none">
+                    <span class="n">Not linked to any card</span>
+                    <span class="f">${loose.length}</span>
+                </div>
+                ${loose.map(card).join('')}
+            </div>`);
+    }
+    return out.join('') || '<p style="color:#8a7a60;">Nothing else stored.</p>';
+}
+
+/** The collapsed list below the section. Its open state survives a rebuild. */
+function charactersRestHtml(inner, count) {
+    return `
+        <div class="better-img-gen-disclose${charactersListOpen ? ' open' : ''}" id="better-img-gen-char-rest">
+            <div class="better-img-gen-disclose-head">
+                <span class="better-img-gen-card-toggle">▶</span>
+                <span class="lbl">All other characters</span>
+                <span class="n">(${count})</span>
+            </div>
+            <div class="better-img-gen-disclose-body">${inner}</div>
+        </div>`;
+}
+
 function buildCharactersPanel() {
     const s = getStoredSettings();
     const stored = s.characterTags || {};
@@ -6211,11 +6516,24 @@ function buildCharactersPanel() {
             Configs set to Danbooru tags use both.
         </div>` : '';
 
+    const ctx = cardContext();
     const names = Object.keys(stored);
     const records = names.map(name => normalizeCharacter(stored[name]));
     const withLora = records.filter(c => c.model).length;
     const usable = records.filter(c => characterLoraApplies(c, baseModel)).length;
-    const cards = names.map((name, i) => buildCharacterCard(name, records[i], s, baseModel)).join('');
+
+    const entries = names.map((name, i) => ({ name, c: records[i] }));
+    const card = entry => buildCharacterCard(entry.name, entry.c, s, baseModel, ctx);
+    const here = ctx.open.size ? entries.filter(entry => characterIsHere(entry.c, ctx.open)) : [];
+    const rest = entries.filter(entry => !here.includes(entry));
+
+    // With no chat open there is no card to group by, so the whole list is
+    // shown flat and expanded, exactly as it was before any of this: nobody
+    // outside a chat should have to open a dropdown to find a character.
+    const cards = ctx.active.length
+        ? charactersHereHtml(here.map(card).join(''), ctx)
+            + charactersRestHtml(charactersGroupedHtml(rest, ctx, card), rest.length)
+        : entries.map(card).join('');
 
     return `
         ${panelHeader('👤', 'Characters', 'live')}
@@ -6229,12 +6547,16 @@ function buildCharactersPanel() {
             <div class="better-img-gen-section-title">👤 Characters</div>
             <div class="better-img-gen-section-subtitle">
                 Per-character Stable Diffusion tags, swapped in for [[Name]] by Danbooru-tag configs. A character
-                may also hold one LoRA, which loads whenever they turn up in a prompt.
+                may also hold one LoRA, which loads whenever they turn up in a prompt. Each one belongs to the
+                cards they appear on, which is how this list is sorted — it changes nothing about when they fire.
             </div>
             <div class="better-img-gen-lora-summary">
                 ${names.length} character${names.length === 1 ? '' : 's'} ·
                 ${withLora} with a LoRA ·
                 ${usable} able to load for ${escapeHtml(baseModelLabel(baseModel))}
+                ${ctx.active.length
+                    ? `· ${here.length} on the card${ctx.active.length === 1 ? '' : 's'} in this chat`
+                    : '· no chat open'}
             </div>
             <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-character"
                     style="margin-bottom:8px;">+ Add Character</button>
