@@ -9,6 +9,7 @@ import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '.
 import {
     normalizeSettings, createSettingsView, getActiveConfig, makeId,
     createStyleRule, createTriggerLora, splitLoraList,
+    normalizeCharacter, characterLoraApplies,
     LORA_STRENGTH_MIN, LORA_STRENGTH_MAX, BASE_MODELS,
 } from './settings-model.js';
 import {
@@ -20,7 +21,7 @@ import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositiv
 import {
     selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack, composeStack,
     pendingLoraTriggers, loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
-    isTriggerRow, eligibleTriggerLoras, deadTriggerLoras,
+    isTriggerRow, eligibleTriggerLoras, deadTriggerLoras, characterStackRows,
     buildLoraGuidance, loraGuidanceLines, guidedTriggerLoras, unnameableTriggerLoras,
 } from './lora-stack.js';
 import {
@@ -804,27 +805,46 @@ function getTriggerLoras() {
 
 /**
  * The stack a config would use right now: its style rows, then the trigger
- * rows its base model allows. `s` may be a view over a card's linked config,
- * so the base model comes from it rather than from whatever is active.
+ * rows its base model allows, then whatever character rows this generation
+ * called for. `s` may be a view over a card's linked config, so the base model
+ * comes from it rather than from whatever is active.
+ *
+ * `characterRows` is empty for anything that is not a fresh generation — a
+ * re-render reads the rows off the image's own record instead, because by then
+ * the prompt holds tags where the character's name used to be.
  */
-function stackFor(s) {
-    return composeStack(s.loraRules || [], getTriggerLoras(), s.baseModel);
+function stackFor(s, characterRows = []) {
+    return composeStack(s.loraRules || [], getTriggerLoras(), s.baseModel, characterRows);
 }
 
 // ── Character Tag System (Epic 6) ────────────────────────
 
-function getCharacterTags() {
+/** The whole store: `{ name: record }` — see normalizeCharacter. */
+function getCharacters() {
     return getSettings().characterTags || {};
 }
 
-function saveCharacterTags(name, tags) {
+/** One character's record, in full shape even when nothing is stored yet. */
+function getCharacter(name) {
+    return normalizeCharacter(getCharacters()[name]);
+}
+
+/**
+ * Write part of a character's record, leaving the rest alone.
+ *
+ * Patching rather than replacing because the card edits the tags and the LoRA
+ * independently: the tag box has a Save button, while the LoRA fields commit
+ * as they change, and neither may wipe the other.
+ */
+function saveCharacter(name, patch) {
     const s = getSettings();
     if (!s.characterTags) s.characterTags = {};
-    s.characterTags[name] = tags;
+    s.characterTags[name] = normalizeCharacter({ ...getCharacter(name), ...patch });
     persistSettings();
 }
 
-function deleteCharacterTags(name) {
+/** Forget a character entirely — tags, LoRA and all. */
+function deleteCharacter(name) {
     const s = getSettings();
     if (s.characterTags) delete s.characterTags[name];
     persistSettings();
@@ -1553,7 +1573,8 @@ async function postImageToChat(result) {
  * @param {string} sdPrompt - the final positive prompt, before LoRA replacement
  * @param {object} s - current settings
  * @param {object} [options] - overrides for the image workbench:
- *   `loraRules` a stack to use instead of the active config's, `seed` a seed to
+ *   `loraRules` a stack to use instead of the active config's, `characterRows`
+ *   the character LoRAs this prompt called for, `seed` a seed to
  *   hold instead of rolling one, and `store: false` to keep the result out of
  *   SillyTavern's image store (an attempt the user may well throw away).
  * @returns {Promise<{url: string, blob: Blob, stored: boolean, prompt: string, basePrompt: string, rules: object[], seed: number, negative: string, width: number, height: number}>}
@@ -1565,7 +1586,7 @@ async function renderPromptToImage(sdPrompt, s, options = {}) {
     // Both come from `s`, not from the ambient active config: `s` may be a
     // view over a card's linked config, or over the config recorded on the
     // image being re-rendered.
-    const rules = Array.isArray(options.loraRules) ? options.loraRules : stackFor(s);
+    const rules = Array.isArray(options.loraRules) ? options.loraRules : stackFor(s, options.characterRows);
     const activeLoras = selectActiveLoras(rules, sdPrompt);
     const loraPrompt = applyLoraTriggers(sdPrompt, activeLoras);
     if (activeLoras.length) console.log('[BetterImgGen] LoRA stack:', describeLoraStack(activeLoras));
@@ -1890,19 +1911,55 @@ function workbenchHtml() {
     `;
 }
 
-/** One compact row of the workbench's stack. */
+// The three places a row in a stack can have come from, in the order they
+// are chained. A row only moves within its own section: the order between
+// them is the pipeline's, not the user's.
+const WB_SECTIONS = [
+    {
+        key: 'style',
+        name: 'Style',
+        note: 'This config’s own look, applied to every image it makes. The only rows Save writes back.',
+        empty: 'This config has no style LoRAs.',
+    },
+    {
+        key: 'trigger',
+        name: 'Triggered',
+        note: 'Universal rows held against this image. They apply only while one of their keywords is in the prompt.',
+        empty: 'No trigger LoRA was held against this image.',
+    },
+    {
+        key: 'character',
+        name: 'Character',
+        note: 'One row per character the prompt named. Their keyword is already in the text above, with that character’s tags.',
+        empty: 'No character in this prompt had a LoRA.',
+    },
+];
+
+const wbOrigin = (rule) => rule?.origin || 'style';
+const wbSectionOf = (rule) => WB_SECTIONS.find(s => s.key === wbOrigin(rule)) || WB_SECTIONS[0];
+const wbRowsOf = (stack, key) => (stack || []).filter(r => wbOrigin(r) === key);
+
+/** One compact row of the workbench's stack. `i` and `len` are its section's. */
 function workbenchRow(rule, i, len, prompt, changed) {
+    const character = wbOrigin(rule) === 'character';
     const kw = isTriggerRow(rule);
     const firing = selectActiveLoras([rule], prompt).length > 0;
-    const badge = !kw
-        ? '<span class="better-img-gen-wb-badge">always</span>'
-        : firing
-            ? '<span class="better-img-gen-wb-badge firing">firing</span>'
-            : '<span class="better-img-gen-wb-badge triggered">triggered</span>';
+    const badge = character
+        ? '<span class="better-img-gen-wb-badge character">character</span>'
+        : !kw
+            ? '<span class="better-img-gen-wb-badge">always</span>'
+            : firing
+                ? '<span class="better-img-gen-wb-badge firing">firing</span>'
+                : '<span class="better-img-gen-wb-badge triggered">triggered</span>';
     const triggers = splitLoraList(rule.triggers);
     const chips = triggers.length
         ? triggers.map(t => `<span class="better-img-gen-wb-tag">${escapeHtml(t)}</span>`).join('')
         : '<span class="better-img-gen-wb-tag none">none set</span>';
+    const origin = character
+        ? `Brought in by ${escapeHtml(rule.char || 'a character')}. Changes here apply to this image only — to keep them, edit them under 👤 Characters.`
+        : kw
+            ? 'A universal trigger LoRA. Changes here apply to this image only — to keep them, edit it under ⚡ Trigger LoRAs.'
+            : 'A style LoRA of this image’s config. The Save button below writes this row back.';
 
     return `
         <div class="better-img-gen-wb-row${rule.on ? '' : ' off'}${changed ? ' changed' : ''}" data-id="${rule.id}">
@@ -1911,7 +1968,7 @@ function workbenchRow(rule, i, len, prompt, changed) {
                     <input type="checkbox" data-wb-field="on"${rule.on ? ' checked' : ''}>
                 </label>
                 <span class="better-img-gen-wb-row-name" title="${escapeHtml(rule.model)}">
-                    ${escapeHtml(loraDisplayName(rule.model))}
+                    ${escapeHtml(character && rule.char ? rule.char : loraDisplayName(rule.model))}
                 </span>
                 ${badge}
                 <span class="better-img-gen-wb-stop">
@@ -1924,10 +1981,23 @@ function workbenchRow(rule, i, len, prompt, changed) {
             <div class="better-img-gen-wb-row-body">
                 <div class="better-img-gen-field">
                     <label>Where this row comes from</label>
-                    <div class="better-img-gen-field-hint">${kw
-                        ? 'A universal trigger LoRA. Changes here apply to this image only — to keep them, edit it under ⚡ Trigger LoRAs.'
-                        : 'A style LoRA of this image’s config. The Save button below writes this row back.'}</div>
+                    <div class="better-img-gen-field-hint">${origin}</div>
                 </div>
+                ${character ? `
+                <div class="better-img-gen-field">
+                    <label>LoRA file</label>
+                    <div class="better-img-gen-wb-readonly">${escapeHtml(loraDisplayName(rule.model))}</div>
+                </div>
+                <div class="better-img-gen-field">
+                    <label>Keyword</label>
+                    <div class="better-img-gen-wb-readonly">${rule.keyword
+                        ? `Already in the prompt, with ${escapeHtml(rule.char)}’s tags: <b>${escapeHtml(rule.keyword)}</b>`
+                        : 'This LoRA needs no keyword.'}</div>
+                    <div class="better-img-gen-field-hint">
+                        Edit it in the prompt box above, where it actually sits. Switching this row off drops the
+                        LoRA from this image only.
+                    </div>
+                </div>` : ''}
                 <div class="better-img-gen-field"${kw ? '' : ' hidden'}>
                     <label>Trigger keywords</label>
                     <input type="text" class="better-img-gen-input" data-wb-field="keywords"
@@ -1942,7 +2012,7 @@ function workbenchRow(rule, i, len, prompt, changed) {
                     <input type="number" class="better-img-gen-input" data-wb-field="sc"
                            min="${LORA_STRENGTH_MIN}" max="${LORA_STRENGTH_MAX}" step="0.05" value="${loraClipStrength(rule)}">
                 </div>
-                <div class="better-img-gen-field">
+                <div class="better-img-gen-field"${character ? ' hidden' : ''}>
                     <label>Activation tags</label>
                     <div class="better-img-gen-wb-tags">
                         ${chips}
@@ -1952,6 +2022,7 @@ function workbenchRow(rule, i, len, prompt, changed) {
                 <div class="better-img-gen-wb-rowacts">
                     <button class="better-img-gen-btn better-img-gen-btn-small" data-wb-act="up"${i === 0 ? ' disabled' : ''}>↑ earlier</button>
                     <button class="better-img-gen-btn better-img-gen-btn-small" data-wb-act="down"${i === len - 1 ? ' disabled' : ''}>↓ later</button>
+                    <span class="better-img-gen-field-hint">within ${escapeHtml(wbSectionOf(rule).name)}</span>
                     <span class="better-img-gen-wb-spacer"></span>
                     <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-danger" data-wb-act="remove">✕ Remove</button>
                 </div>
@@ -2015,8 +2086,24 @@ function renderWorkbench() {
     // patches the rows in place rather than replacing the element under them.
     const open = new Set([...document.querySelectorAll('.better-img-gen-wb-row.open')].map(el => el.dataset.id));
     document.getElementById('bimg-wb-stack').innerHTML = draft.stack.length
-        ? draft.stack.map((rule, i) =>
-            workbenchRow(rule, i, draft.stack.length, draft.basePrompt, changed.has(rule.id))).join('')
+        ? WB_SECTIONS.map((section) => {
+            const rows = wbRowsOf(draft.stack, section.key);
+            const live = rows.filter(r => selectActiveLoras([r], draft.basePrompt).length > 0).length;
+            return `
+                <div class="better-img-gen-wb-sect ${section.key}" data-sect="${section.key}">
+                    <div class="better-img-gen-wb-sect-head">
+                        <span class="better-img-gen-wb-sect-name">${section.name}</span>
+                        <span class="better-img-gen-wb-sect-count">${rows.length
+                            ? `${rows.length} row${rows.length === 1 ? '' : 's'} · ${live} applying`
+                            : 'none'}</span>
+                    </div>
+                    <p class="better-img-gen-wb-sect-note">${section.note}</p>
+                    ${rows.length
+                        ? rows.map((rule, i) =>
+                            workbenchRow(rule, i, rows.length, draft.basePrompt, changed.has(rule.id))).join('')
+                        : `<div class="better-img-gen-wb-sect-empty">${section.empty}</div>`}
+                </div>`;
+        }).join('')
         : '<p class="better-img-gen-field-hint">This stack is empty. Press + Add to put a LoRA in it.</p>';
     open.forEach(id => {
         document.querySelector(`.better-img-gen-wb-row[data-id="${id}"]`)?.classList.add('open');
@@ -2071,8 +2158,11 @@ function refreshWorkbenchState() {
 
     const summary = stackSummary(draft.stack, draft.basePrompt);
     document.getElementById('bimg-wb-summary').innerHTML =
-        `<b>${summary.active}</b> of ${summary.total} applying to this prompt`
-        + (changed.size ? ` · <b>${changed.size}</b> differ from the saved config` : '');
+        `<b>${summary.active}</b> of ${summary.total} applying to this prompt · `
+        + WB_SECTIONS.map(s => `${wbRowsOf(draft.stack, s.key).length} ${s.name.toLowerCase()}`).join(' · ')
+        + (changed.size
+            ? ` · <b>${changed.size}</b> style row${changed.size === 1 ? '' : 's'} differ from the saved config`
+            : '');
 
     for (const rule of draft.stack) {
         const row = document.querySelector(`.better-img-gen-wb-row[data-id="${rule.id}"]`);
@@ -2113,6 +2203,12 @@ function applyWorkbenchFilter() {
         row.hidden = !hit;
         if (hit) shown++;
     }
+    // A heading above nothing reads as a section that lost its rows, so a
+    // section the filter has emptied goes with them.
+    for (const section of document.querySelectorAll('.better-img-gen-wb-sect')) {
+        const rows = [...section.querySelectorAll('.better-img-gen-wb-row')];
+        section.hidden = !!filter && rows.length > 0 && rows.every(row => row.hidden);
+    }
     const empty = document.getElementById('bimg-wb-no-match');
     if (empty) empty.hidden = shown > 0 || stack.length === 0;
 }
@@ -2128,9 +2224,14 @@ function wireWorkbench($el) {
         const i = draft().stack.indexOf(rule);
 
         if (act === 'up' || act === 'down') {
-            const j = i + (act === 'up' ? -1 : 1);
-            if (j < 0 || j >= draft().stack.length) return;
+            // Within its own section only. Style, then triggered, then
+            // character is the order the LoRAs are chained in, and that is the
+            // pipeline's to decide, not the user's.
             const stack = draft().stack;
+            const peers = wbRowsOf(stack, wbOrigin(rule));
+            const peer = peers[peers.indexOf(rule) + (act === 'up' ? -1 : 1)];
+            if (!peer) return;
+            const j = stack.indexOf(peer);
             [stack[i], stack[j]] = [stack[j], stack[i]];
         } else if (act === 'remove') {
             draft().stack.splice(i, 1);
@@ -2205,7 +2306,12 @@ function wireWorkbench($el) {
         const files = await askLoraFiles(have, 'Add LoRAs to this image');
         // Added here, it is a style row: saving to the config is the only way
         // to keep it, and that writes style rows (Q28).
-        for (const model of files) draft().stack.push({ ...createStyleRule({ model }), origin: 'style', keywords: '' });
+        // After the last style row rather than at the end, so the sections
+        // stay in chain order and the new row is where Save will look for it.
+        const style = wbRowsOf(draft().stack, 'style');
+        const at = style.length ? draft().stack.indexOf(style[style.length - 1]) + 1 : 0;
+        draft().stack.splice(at, 0, ...files.map(model => (
+            { ...createStyleRule({ model }), origin: 'style', keywords: '' })));
         if (files.length) renderWorkbench();
     });
 
@@ -2518,14 +2624,23 @@ async function generateImage(modeId, inputs = {}, configId = null) {
 
         // 3. Passes 2 and 3: character tags (tags dialect only), then style prefix.
         // Done before the editor so the user sees resolved tags, not [[Name]].
-        const { prompt: finalPrompt, unmatched } = assemblePositivePrompt(sdPrompt, {
-            characterTags: getCharacterTags(),
+        const { prompt: finalPrompt, unmatched, fired } = assemblePositivePrompt(sdPrompt, {
+            characters: getCharacters(),
             dialect: config.dialect,
             stylePrefix: config.stylePrefix,
+            baseModel: config.baseModel,
         });
         if (unmatched.length) {
             toastr.warning(`No stored tags for ${unmatched.join(', ')}`);
         }
+        // Two likenesses in one image tend to bleed into each other. Both load
+        // — quietly dropping one the user set up would be worse — but they are
+        // told, so a blended face is not a mystery.
+        if (fired.length > 1) {
+            toastr.info(`${fired.length} character LoRAs loaded (${fired.map(c => c.name).join(', ')})`
+                + ' — faces may blend. Switch one off for a single attempt in the workbench.');
+        }
+        const characterRows = characterStackRows(fired);
 
         // 4. Edit prompt before generation if enabled
         if (s.editBeforeGenerate && finalPrompt) {
@@ -2540,7 +2655,7 @@ async function generateImage(modeId, inputs = {}, configId = null) {
         }
 
         // 5. Render it: LoRA matching, workflow, ComfyUI, stored image
-        const result = await renderPromptToImage(sdPrompt, s, { configId: config?.id || null });
+        const result = await renderPromptToImage(sdPrompt, s, { configId: config?.id || null, characterRows });
 
         // 6. Post it to chat as a native media message
         await postImageToChat(result);
@@ -2697,7 +2812,7 @@ function openTagGenerationDialog(presetName = '') {
                 return;
             }
 
-            saveCharacterTags(charName, trimmedTags);
+            saveCharacter(charName, { tags: trimmedTags });
             refreshCharactersPanel();
             toastr.success(`Tags generated for ${charName}`);
             dlg.dialog('close');
@@ -3196,7 +3311,10 @@ function wireGenerationPanel($modal) {
         let value = this.type === 'checkbox' ? this.checked : this.value;
         if (this.dataset.number !== undefined) value = parseFloat(value) || 0;
         configDraft[key] = value;
-        if (key === 'dialect') refreshCharactersPanel();
+        // Both decide what the Characters panel can say: the dialect whether
+        // tags are substituted at all, the base model which character LoRAs
+        // could load.
+        if (key === 'dialect' || key === 'baseModel') refreshCharactersPanel();
         updateDraftState();
     });
 
@@ -3706,60 +3824,198 @@ function wireServerPanel($modal) {
 function refreshCharactersPanel() {
     const panel = document.getElementById('better-img-gen-panel-characters');
     if (!panel) return;
+    // A rebuilt panel is a collapsed panel, which would throw the user out of
+    // the card they are working in, so the open ones are put back.
+    const open = [...panel.querySelectorAll('.better-img-gen-card.expanded')]
+        .map(el => el.dataset.charName).filter(Boolean);
     panel.innerHTML = buildCharactersPanel();
+    for (const name of open) {
+        panel.querySelector(`.better-img-gen-card[data-char-name="${CSS.escape(name)}"]`)
+            ?.classList.add('expanded');
+    }
     wireCharacterPanelEvents();
 }
 
 function wireCharacterPanelEvents() {
+    const panel = document.getElementById('better-img-gen-panel-characters');
+    if (!panel) return;
+
     // Tag generation prompt: saves instantly
     const genPrompt = document.getElementById('better-img-gen-char-tag-gen-prompt');
     if (genPrompt) {
         genPrompt.addEventListener('input', () => saveCharacterTagGenPrompt(genPrompt.value));
     }
 
-    // Character: Save Tags
-    document.querySelectorAll('.better-img-gen-char-tags-save').forEach(btn => {
+    const cardName = (el) => el.closest('.better-img-gen-char-card').dataset.charName;
+
+    /** Reopen a card after a rebuild, and bring it into view. */
+    const reveal = (name) => {
+        const card = document.querySelector(
+            `#better-img-gen-panel-characters .better-img-gen-card[data-char-name="${CSS.escape(name)}"]`);
+        card?.classList.add('expanded');
+        card?.scrollIntoView({ block: 'nearest' });
+    };
+
+    // A character can be made here, not only by generating tags for one. A
+    // LoRA may be the whole of what is stored about them, and that character
+    // would otherwise have no way into the list.
+    document.getElementById('better-img-gen-add-character')?.addEventListener('click', () => {
+        const typed = window.prompt('Character name, spelled as the LLM will write it in [[brackets]]:');
+        const name = String(typed || '').trim();
+        if (!name) return;
+        const existing = Object.keys(getCharacters()).find(n => n.toLowerCase() === name.toLowerCase());
+        if (existing) {
+            toastr.info(`${existing} is already in the list.`);
+            reveal(existing);
+            return;
+        }
+        saveCharacter(name, {});
+        refreshCharactersPanel();
+        reveal(name);
+    });
+
+    // Character: Save Tags. The tag box keeps its button — it is written in
+    // long strokes, and a save on every keystroke would fight the typing.
+    panel.querySelectorAll('.better-img-gen-char-tags-save').forEach(btn => {
         btn.addEventListener('click', function () {
-            const card = this.closest('.better-img-gen-card');
-            const name = card.dataset.charName;
-            const tags = card.querySelector('.better-img-gen-char-tags').value;
-            saveCharacterTags(name, tags);
-            // Update the badge in place rather than re-rendering: a full refresh
-            // would collapse the card the user is currently editing.
-            const badge = card.querySelector('.better-img-gen-badge');
-            if (badge) {
-                const hasTags = !!tags.trim();
-                badge.classList.toggle('has-tags', hasTags);
-                badge.classList.toggle('no-tags', !hasTags);
-                badge.textContent = hasTags ? 'Tags Set' : 'No Tags';
-            }
+            const card = this.closest('.better-img-gen-char-card');
+            const name = cardName(this);
+            saveCharacter(name, { tags: card.querySelector('.better-img-gen-char-tags').value });
+            refreshCharacterHeader(card, name);
             toastr.success('Tags saved for ' + name);
         });
     });
 
     // Character: Generate from LLM
-    document.querySelectorAll('.better-img-gen-char-tags-generate').forEach(btn => {
+    panel.querySelectorAll('.better-img-gen-char-tags-generate').forEach(btn => {
         btn.addEventListener('click', function () {
-            const card = this.closest('.better-img-gen-card');
-            const name = card.dataset.charName;
+            const name = cardName(this);
             const existingDialog = document.getElementById('better-img-gen-tag-dialog');
             if (existingDialog) $(existingDialog).dialog('destroy').remove();
             openTagGenerationDialog(name);
         });
     });
 
-    // Character: Clear Tags
-    document.querySelectorAll('.better-img-gen-char-tags-clear').forEach(btn => {
+    // Character: Delete. It takes the LoRA with it, so say so.
+    panel.querySelectorAll('.better-img-gen-char-delete').forEach(btn => {
         btn.addEventListener('click', function () {
-            const card = this.closest('.better-img-gen-card');
-            const name = card.dataset.charName;
-            if (confirm('Clear tags for ' + name + '?')) {
-                deleteCharacterTags(name);
-                refreshCharactersPanel();
-                toastr.success('Tags cleared for ' + name);
-            }
+            const name = cardName(this);
+            const what = getCharacter(name).model
+                ? `everything stored for ${name}, their LoRA included`
+                : `everything stored for ${name}`;
+            if (!confirm(`Delete ${what}?`)) return;
+            characterLoraSlots.delete(name);
+            deleteCharacter(name);
+            refreshCharactersPanel();
+            toastr.success('Deleted ' + name);
         });
     });
+
+    panel.querySelectorAll('.better-img-gen-char-lora-add').forEach(btn => {
+        btn.addEventListener('click', function () {
+            const name = cardName(this);
+            characterLoraSlots.add(name);
+            // Opened on the active config's base: it is the one base we can be
+            // sure the user is working with, and a slot with none ticked
+            // arrives unable to load at all.
+            const base = savedActiveConfig()?.baseModel;
+            if (base && getCharacter(name).bases.length === 0) saveCharacter(name, { bases: [base] });
+            refreshCharactersPanel();
+            reveal(name);
+        });
+    });
+
+    panel.querySelectorAll('.better-img-gen-char-lora-remove').forEach(btn => {
+        btn.addEventListener('click', function () {
+            const name = cardName(this);
+            if (getCharacter(name).model
+                && !confirm(`Remove ${name}’s LoRA? Their tags stay as they are.`)) return;
+            characterLoraSlots.delete(name);
+            saveCharacter(name, { model: '', keyword: '', bases: [] });
+            refreshCharactersPanel();
+        });
+    });
+
+    panel.querySelectorAll('.better-img-gen-char-card .better-img-gen-base-chip').forEach(chip => {
+        chip.addEventListener('click', function () {
+            const name = cardName(this);
+            const { bases } = getCharacter(name);
+            const id = this.dataset.baseId;
+            // Kept in BASE_MODELS order, so two characters ticked the same way
+            // read the same way whatever order they were ticked in.
+            saveCharacter(name, {
+                bases: bases.includes(id)
+                    ? bases.filter(b => b !== id)
+                    : BASE_MODELS.filter(b => bases.includes(b) || b === id),
+            });
+            refreshCharactersPanel();
+        });
+    });
+
+    panel.querySelectorAll('.better-img-gen-char-card [data-char-field]').forEach(el => {
+        const event = (el.type === 'checkbox' || el.tagName === 'SELECT') ? 'change' : 'input';
+        el.addEventListener(event, onCharacterField);
+    });
+}
+
+/**
+ * One of a character's LoRA fields changed. Unlike the tags, these commit as
+ * they are touched: the panel is universal and saves immediately, as its
+ * header says.
+ *
+ * A field that only carries a value is patched into the card in place. One
+ * that changes what the card *is* — its file, its bases, whether CLIP has a
+ * strength of its own — rebuilds the panel, because the controls themselves
+ * are different afterwards.
+ */
+function onCharacterField() {
+    const card = this.closest('.better-img-gen-char-card');
+    const name = card.dataset.charName;
+    const field = this.dataset.charField;
+    const c = getCharacter(name);
+
+    // The "+ another base" dropdown adds a chip rather than holding a value.
+    if (field === 'addBase') {
+        if (!this.value) return;
+        saveCharacter(name, { bases: BASE_MODELS.filter(b => c.bases.includes(b) || b === this.value) });
+        refreshCharactersPanel();
+        return;
+    }
+
+    if (this.type === 'checkbox' || field === 'model') {
+        saveCharacter(name, { [field]: this.type === 'checkbox' ? this.checked : this.value });
+        refreshCharactersPanel();
+        return;
+    }
+
+    if (field === 'sm' || field === 'sc') {
+        const n = Number(this.value);
+        if (this.value === '' || !Number.isFinite(n)) return;
+        const value = Math.min(LORA_STRENGTH_MAX, Math.max(LORA_STRENGTH_MIN, n));
+        const patch = { [field]: value };
+        if (c.linked && field === 'sm') patch.sc = value;
+        saveCharacter(name, patch);
+        // The slider and the number box drive one field between them, so the
+        // one not being touched follows without a re-render pulling the focus
+        // out of the one that is.
+        card.querySelectorAll(`[data-char-field="${field}"]`).forEach(el => {
+            if (el !== this) el.value = value;
+        });
+        if (patch.sc !== undefined) {
+            card.querySelectorAll('[data-char-field="sc"]').forEach(el => { el.value = patch.sc; });
+        }
+        return;
+    }
+
+    saveCharacter(name, { [field]: this.value });
+}
+
+/** Redraw a card's badges without rebuilding the card being typed in. */
+function refreshCharacterHeader(card, name) {
+    const baseModel = (configDraft || savedActiveConfig())?.baseModel;
+    card.querySelectorAll('.better-img-gen-card-header .better-img-gen-badge').forEach(el => el.remove());
+    card.querySelector('.better-img-gen-card-title')
+        .insertAdjacentHTML('afterend', characterBadges(getCharacter(name), baseModel));
 }
 
 /** Keep the template dropdowns in the Modes panel in step with the library. */
@@ -4068,15 +4324,15 @@ function loraStrengthLabel(rule) {
 }
 
 /** One strength control: a slider and a number box driving the same field. */
-function loraStrengthField(label, field, value) {
+function loraStrengthField(label, field, value, attr = 'data-lora-field') {
     const v = loraStrength(value);
     return `
         <div class="better-img-gen-lora-strength">
             <label>${label}</label>
-            <input type="range" class="better-img-gen-range" data-lora-field="${field}"
+            <input type="range" class="better-img-gen-range" ${attr}="${field}"
                    min="-1" max="2" step="0.05" value="${v}">
             <input type="number" class="better-img-gen-input better-img-gen-lora-number"
-                   data-lora-field="${field}" min="${LORA_STRENGTH_MIN}" max="${LORA_STRENGTH_MAX}"
+                   ${attr}="${field}" min="${LORA_STRENGTH_MIN}" max="${LORA_STRENGTH_MAX}"
                    step="0.05" value="${v}">
         </div>
     `;
@@ -4193,16 +4449,25 @@ function visibleBaseModels(row) {
     const s = getStoredSettings();
     const seen = new Set(row?.bases || []);
     for (const other of s.triggerLoras || []) for (const id of other.bases || []) seen.add(id);
+    for (const record of Object.values(s.characterTags || {})) {
+        for (const id of (record?.bases || [])) seen.add(id);
+    }
     for (const config of s.configs || []) if (config.baseModel) seen.add(config.baseModel);
     return BASE_MODELS.filter(id => seen.has(id));
 }
 
-/** The base multi-select: toggle chips, plus a dropdown for the rest. */
-function triggerBaseChips(row) {
+/**
+ * The base multi-select: toggle chips, plus a dropdown for the rest.
+ *
+ * `attr` is the field namespace of whatever owns the chips — a trigger row or
+ * a character — so one control serves both without the two panels' handlers
+ * ever seeing each other's events.
+ */
+function baseChipsHtml(bases, attr) {
     const here = savedActiveConfig()?.baseModel;
-    const shown = visibleBaseModels(row);
+    const shown = visibleBaseModels({ bases });
     const chips = shown.map(id => `
-        <span class="better-img-gen-base-chip${row.bases.includes(id) ? ' on' : ''}${id === here ? ' here' : ''}"
+        <span class="better-img-gen-base-chip${bases.includes(id) ? ' on' : ''}${id === here ? ' here' : ''}"
               data-base-id="${escapeHtml(id)}"
               title="${id === here ? 'The active config’s base model' : 'Click to toggle'}">${escapeHtml(baseModelLabel(id))}</span>`).join('');
     const rest = BASE_MODELS.filter(id => !shown.includes(id))
@@ -4210,12 +4475,16 @@ function triggerBaseChips(row) {
     return `
         <div class="better-img-gen-base-chips">
             ${chips}
-            <select class="better-img-gen-select better-img-gen-base-add" data-trigger-field="addBase">
+            <select class="better-img-gen-select better-img-gen-base-add" ${attr}="addBase">
                 <option value="">+ another base…</option>
                 ${rest}
             </select>
         </div>
     `;
+}
+
+function triggerBaseChips(row) {
+    return baseChipsHtml(row.bases, 'data-trigger-field');
 }
 
 /** Is this a row with a condition written but no keyword to name it by? */
@@ -4618,39 +4887,148 @@ function buildTemplatesPanel() {
     `;
 }
 
-function buildCharactersPanel() {
-    const s = getStoredSettings();
-    const charTags = s.characterTags || {};
-    const dialect = (configDraft || savedActiveConfig())?.dialect;
-    const proseNote = dialect === 'prose' ? `
-        <div class="better-img-gen-notice">
-            This config uses natural-language prompts, so stored tags are not added to its images.
-            Configs set to Danbooru tags use them.
-        </div>` : '';
+// ── Characters panel (universal) ──────────────────────────
+//
+// A character is their tags and, optionally, one LoRA of their own. The LoRA
+// lives here rather than in either LoRA panel because it is keyed to the
+// character: it loads when they turn up in a prompt, and its keyword goes in
+// where their tags are substituted.
 
-    const cards = Object.keys(charTags).map(name => `
-        <div class="better-img-gen-card" data-char-name="${escapeHtml(name)}">
+/** Characters whose empty LoRA slot the user has opened. UI state only. */
+const characterLoraSlots = new Set();
+
+/** Header badges: what is stored, and whether the LoRA can load here. */
+function characterBadges(c, baseModel) {
+    const hasTags = !!c.tags.trim();
+    const out = [`<span class="better-img-gen-badge ${hasTags ? 'has-tags' : 'no-tags'}">`
+        + `${hasTags ? 'Tags Set' : 'No Tags'}</span>`];
+    if (!c.model) return out.join('');
+
+    if (!c.on) {
+        out.push('<span class="better-img-gen-badge better-img-gen-char-badge">LoRA off</span>');
+    } else if (c.bases.length === 0) {
+        out.push('<span class="better-img-gen-badge better-img-gen-char-badge never"'
+            + ' title="No base model ticked, so this LoRA can never load">no base · never loads</span>');
+    } else if (characterLoraApplies(c, baseModel)) {
+        out.push('<span class="better-img-gen-badge better-img-gen-char-badge on"'
+            + ' title="Loads for the active config when this character is in a prompt">LoRA</span>');
+    } else {
+        out.push('<span class="better-img-gen-badge better-img-gen-char-badge other"'
+            + ` title="Trained for ${escapeHtml(c.bases.map(baseModelLabel).join(', '))}">other base</span>`);
+    }
+    return out.join('');
+}
+
+/** The LoRA half of a character card, or the button that opens it. */
+function characterLoraBlock(name, c, s, baseModel) {
+    if (!c.model && !characterLoraSlots.has(name)) {
+        return '<button class="better-img-gen-btn better-img-gen-char-lora-add">'
+            + '+ Add a character LoRA</button>';
+    }
+    const applies = characterLoraApplies(c, baseModel);
+    return `
+        <div class="better-img-gen-char-lora">
+            <div class="better-img-gen-char-lora-head">Character LoRA</div>
+            <div class="better-img-gen-field" style="margin-bottom:8px;">
+                <label>LoRA</label>
+                ${serverSelectHtml(s.cachedLoRAs, c.model, '— Select LoRA —', 'data-char-field="model"')}
+            </div>
+            <div class="better-img-gen-field" style="margin-bottom:8px;">
+                <label>Keyword</label>
+                <input type="text" class="better-img-gen-input" data-char-field="keyword"
+                       value="${escapeHtml(c.keyword)}" placeholder="the token this LoRA answers to">
+                <div class="better-img-gen-field-hint">
+                    Put into the prompt where ${escapeHtml(name)}’s tags go, in front of them — not at the front
+                    of the whole prompt, so in an image of several people it stays with them. Leave it empty for
+                    a LoRA that needs no keyword.
+                </div>
+            </div>
+            <div class="better-img-gen-field" style="margin-bottom:8px;">
+                <label>Base models this LoRA is for</label>
+                ${baseChipsHtml(c.bases, 'data-char-field')}
+                <div class="better-img-gen-field-hint">
+                    A config on any other base still gets the tags, and skips the LoRA. The chip outlined in
+                    green is the active config’s.
+                </div>
+                <div class="better-img-gen-field-warn"${c.bases.length ? ' hidden' : ''}>
+                    ⚠ Nothing ticked, so this LoRA can never load. Tick the bases its file was trained for.
+                </div>
+            </div>
+            ${loraStrengthField('Strength', 'sm', c.sm, 'data-char-field')}
+            <label class="better-img-gen-checkbox" style="margin:4px 0 8px;">
+                <input type="checkbox" data-char-field="linked"${c.linked ? ' checked' : ''}>
+                Use one strength for both model and CLIP
+            </label>
+            <div class="better-img-gen-char-clip"${c.linked ? ' hidden' : ''}>
+                ${loraStrengthField('CLIP strength', 'sc', c.sc, 'data-char-field')}
+            </div>
+            <label class="better-img-gen-checkbox" style="margin:4px 0 8px;">
+                <input type="checkbox" data-char-field="on"${c.on ? ' checked' : ''}>
+                Load this LoRA when ${escapeHtml(name)} is in a prompt
+            </label>
+            <div class="better-img-gen-field-hint" style="margin-bottom:8px;">
+                ${c.model
+                    ? (applies
+                        ? 'Loads for the active config, chained after its style and trigger LoRAs.'
+                        : 'Does not load for the active config.')
+                    : 'Pick a file above. Until then nothing loads.'}
+            </div>
+            <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-danger better-img-gen-char-lora-remove">
+                Remove LoRA
+            </button>
+        </div>
+    `;
+}
+
+function buildCharacterCard(name, c, s, baseModel) {
+    const hasTags = !!c.tags.trim();
+    return `
+        <div class="better-img-gen-card better-img-gen-char-card" data-char-name="${escapeHtml(name)}">
             <div class="better-img-gen-card-header">
                 <span class="better-img-gen-card-title">${escapeHtml(name)}</span>
-                <span class="better-img-gen-badge ${charTags[name] ? 'has-tags' : 'no-tags'}">
-                    ${charTags[name] ? 'Tags Set' : 'No Tags'}
-                </span>
+                ${characterBadges(c, baseModel)}
                 <span class="better-img-gen-card-toggle">▶</span>
             </div>
             <div class="better-img-gen-card-body">
                 <div class="better-img-gen-field" style="margin-bottom:8px;">
                     <label>SD Tags</label>
                     <textarea class="better-img-gen-textarea better-img-gen-char-tags" rows="4"
-                              placeholder="Enter SD tags (comma-separated)...">${escapeHtml(charTags[name] || '')}</textarea>
+                              placeholder="Enter SD tags (comma-separated)...">${escapeHtml(c.tags)}</textarea>
+                    ${!hasTags && c.model ? `
+                    <div class="better-img-gen-field-hint">
+                        No tags, so the LoRA and its keyword carry the likeness on their own. That is a complete
+                        setup — nothing is reported missing when an image is generated.
+                    </div>` : ''}
                 </div>
-                <div style="display:flex;gap:8px;">
+                ${characterLoraBlock(name, c, s, baseModel)}
+                <div style="display:flex;gap:8px;margin-top:10px;">
                     <button class="better-img-gen-btn better-img-gen-btn-primary better-img-gen-char-tags-save">Save Tags</button>
                     <button class="better-img-gen-btn better-img-gen-char-tags-generate">🤖 Generate from LLM</button>
-                    <button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-char-tags-clear">Clear</button>
+                    <button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-char-delete">Delete</button>
                 </div>
             </div>
         </div>
-    `).join('');
+    `;
+}
+
+function buildCharactersPanel() {
+    const s = getStoredSettings();
+    const stored = s.characterTags || {};
+    const config = configDraft || savedActiveConfig();
+    const dialect = config?.dialect;
+    const baseModel = config?.baseModel;
+    const proseNote = dialect === 'prose' ? `
+        <div class="better-img-gen-notice">
+            This config uses natural-language prompts, so stored tags are not added to its images — and a
+            character LoRA is injected at that substitution, so none of them load for it either.
+            Configs set to Danbooru tags use both.
+        </div>` : '';
+
+    const names = Object.keys(stored);
+    const records = names.map(name => normalizeCharacter(stored[name]));
+    const withLora = records.filter(c => c.model).length;
+    const usable = records.filter(c => characterLoraApplies(c, baseModel)).length;
+    const cards = names.map((name, i) => buildCharacterCard(name, records[i], s, baseModel)).join('');
 
     return `
         ${panelHeader('👤', 'Characters', 'live')}
@@ -4661,10 +5039,20 @@ function buildCharactersPanel() {
             <textarea class="better-img-gen-textarea" id="better-img-gen-char-tag-gen-prompt" rows="3">${escapeHtml(s.characterTagGenPrompt)}</textarea>
         </div>
         <div class="better-img-gen-section">
-            <div class="better-img-gen-section-title">👤 Character SD Tags</div>
-            <div class="better-img-gen-section-subtitle">Per-character Stable Diffusion tags, swapped in for [[Name]] by Danbooru-tag configs.</div>
+            <div class="better-img-gen-section-title">👤 Characters</div>
+            <div class="better-img-gen-section-subtitle">
+                Per-character Stable Diffusion tags, swapped in for [[Name]] by Danbooru-tag configs. A character
+                may also hold one LoRA, which loads whenever they turn up in a prompt.
+            </div>
+            <div class="better-img-gen-lora-summary">
+                ${names.length} character${names.length === 1 ? '' : 's'} ·
+                ${withLora} with a LoRA ·
+                ${usable} able to load for ${escapeHtml(baseModelLabel(baseModel))}
+            </div>
+            <button class="better-img-gen-btn better-img-gen-btn-primary" id="better-img-gen-add-character"
+                    style="margin-bottom:8px;">+ Add Character</button>
             <div id="better-img-gen-char-list">
-                ${cards || '<p style="color:#8a7a60;">No characters with stored tags yet. Tags will appear here when you add them.</p>'}
+                ${cards || '<p style="color:#8a7a60;">Nothing stored yet. Add a character here, or generate tags for one from the 🖼 menu.</p>'}
             </div>
         </div>
     `;

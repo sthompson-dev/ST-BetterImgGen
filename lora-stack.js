@@ -5,13 +5,15 @@
 // Pure module, no SillyTavern imports, so it can be tested with
 // `node --test tests/lora-stack.test.js`.
 //
-// A generation's stack is composed from two lists:
+// A generation's stack is composed from three sources:
 //
-//   style    the config's own `loraRules`, which apply to every image it makes
-//   trigger  the universal `triggerLoras`, which apply to a config whose base
-//            model they are ticked for, when a keyword turns up in the prompt
+//   style      the config's own `loraRules`, which apply to every image it makes
+//   trigger    the universal `triggerLoras`, which apply to a config whose base
+//              model they are ticked for, when a keyword turns up in the prompt
+//   character  one row per character the prompt named, from the character store
 //
-// `composeStack` merges them into one ordered array — style rows first (Q29) —
+// `composeStack` merges them into one ordered array — style rows first (Q29),
+// character rows last —
 // where each row carries an `origin` saying which list it came from. From
 // there on the stack is one thing: it is what gets recorded against the image,
 // what the workbench edits, and what is written into the workflow.
@@ -65,6 +67,12 @@ export function matchLoraKeywords(prompt, rule) {
     return keywords.some(kw => containsPhrase(prompt, kw));
 }
 
+/** What a row is, for logs and labels: `always`, `triggered` or `character`. */
+export function stackRowKind(rule) {
+    if (rule?.origin === 'character') return 'character';
+    return isTriggerRow(rule) ? 'triggered' : 'always';
+}
+
 /**
  * Is this row one that waits for a keyword?
  *
@@ -91,19 +99,53 @@ export function eligibleTriggerLoras(triggerLoras, baseModel) {
 }
 
 /**
+ * The stack rows one generation's character LoRAs become.
+ *
+ * `fired` is what `resolveCharacterPlaceholders` reported: the characters this
+ * prompt named whose LoRA applies to the generating config. The id is derived
+ * from the name rather than rolled, so the same character always produces the
+ * same row and an image reopened later lines its rows up with the store.
+ *
+ * The row carries no activation tags. The character's keyword already went
+ * into the prompt where their tags were substituted, and prepending it a
+ * second time would silently double its weight.
+ */
+export function characterStackRows(fired) {
+    return (Array.isArray(fired) ? fired : [])
+        .filter(c => c && c.model)
+        .map(c => normalizeStackRow({
+            id: `char_${String(c.name).trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '_')}`,
+            model: c.model,
+            on: true,
+            sm: c.sm,
+            sc: c.sc,
+            linked: c.linked,
+            triggers: '',
+            keywords: '',
+            origin: 'character',
+            char: c.name,
+            keyword: c.keyword,
+        }));
+}
+
+/**
  * The whole stack for one generation: the config's style rows, then the
- * trigger rows its base model allows (Q29).
+ * trigger rows its base model allows (Q29), then one row per character the
+ * prompt named.
  *
  * Order is not cosmetic — it is the order the LoRAs are chained in and the
  * order their activation tags are prepended in. Style first, because the style
- * rows are the config's identity and the triggered content layers onto it.
+ * rows are the config's identity and the triggered content layers onto it;
+ * character last, so a likeness gets the final word over the scene.
  */
-export function composeStack(styleRules, triggerLoras, baseModel) {
+export function composeStack(styleRules, triggerLoras, baseModel, characterRows = []) {
     const style = (Array.isArray(styleRules) ? styleRules : [])
         .map(rule => normalizeStackRow({ ...rule, origin: 'style' }));
     const trigger = eligibleTriggerLoras(triggerLoras, baseModel)
         .map(row => normalizeStackRow({ ...row, origin: 'trigger' }));
-    return [...style, ...trigger];
+    const character = (Array.isArray(characterRows) ? characterRows : [])
+        .map(row => normalizeStackRow({ ...row, origin: 'character' }));
+    return [...style, ...trigger, ...character];
 }
 
 /**
@@ -159,7 +201,10 @@ export function pendingLoraTriggers(prompt, activeRules) {
 /** One line per active row, for the console: `name @ 0.4/0.4 (always)`. */
 export function describeLoraStack(activeRules) {
     return (activeRules || [])
-        .map(r => `${loraDisplayName(r.model)} @ ${loraStrength(r.sm)}/${loraClipStrength(r)} (${isTriggerRow(r) ? 'triggered' : 'always'})`)
+        .map((r) => {
+            const kind = r.origin === 'character' ? `character: ${r.char}` : stackRowKind(r);
+            return `${loraDisplayName(r.model)} @ ${loraStrength(r.sm)}/${loraClipStrength(r)} (${kind})`;
+        })
         .join(' → ');
 }
 

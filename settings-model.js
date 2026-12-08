@@ -145,7 +145,8 @@ const UNIVERSAL_DEFAULTS = {
         },
     ],
 
-    // Character store
+    // Character store. Each value is a record — see normalizeCharacter — not
+    // the bare tag string it was until character LoRAs existed.
     characterTagGenPrompt: 'The source material below may describe several characters. Generate Stable Diffusion tags describing the visual appearance of the target character only: physical features, hair, eyes, build, clothing, and expression. Ignore every other character. Return only the comma-separated tags, no explanation.',
     characterTags: {},
 
@@ -306,13 +307,87 @@ export function createTriggerLora(overrides = {}) {
  * `mode` is read as a fallback so that a stack recorded against an image before
  * the split still opens, and still re-renders the way it was made.
  */
+export const STACK_ORIGINS = ['style', 'trigger', 'character'];
+
 export function normalizeStackRow(input) {
     const raw = isPlainObject(input) ? input : {};
     const keywords = typeof raw.keywords === 'string' ? raw.keywords : splitLoraList(raw.keywords).join(', ');
-    const origin = raw.origin === 'trigger' || raw.origin === 'style'
+    const origin = STACK_ORIGINS.includes(raw.origin)
         ? raw.origin
         : (raw.mode === 'keyword' || (raw.mode === undefined && keywords.trim() !== '') ? 'trigger' : 'style');
-    return { ...normalizeCommon(raw), origin, keywords };
+    const row = { ...normalizeCommon(raw), origin, keywords };
+    // A character row carries whose it is. The file name does not say, and by
+    // the time the row is read back off an image the name that brought it in
+    // has long since become tags in the prompt.
+    if (origin === 'character') {
+        row.char = typeof raw.char === 'string' ? raw.char : '';
+        row.keyword = typeof raw.keyword === 'string' ? raw.keyword : '';
+    }
+    return row;
+}
+
+// ── Characters ────────────────────────────────────────────
+//
+// What the extension knows about one character, keyed by name in
+// `settings.characterTags`: the tags swapped in for [[Name]], and optionally a
+// LoRA of their own.
+//
+// A character LoRA is not a third list. It belongs to the character, fires
+// when they turn up in a prompt, and puts its keyword into the prompt at the
+// point their tags are substituted — so it is part of the character record and
+// nowhere else. `bases` gates it exactly as it gates a trigger LoRA: a LoRA
+// trained for Illustrious has no business loading onto a Pony checkpoint.
+//
+// Until this existed a record was the tag string itself, so a string is read
+// as `{ tags }` and every stored map upgrades on load without a version bump.
+
+/** Bring one stored character up to the current shape. */
+export function normalizeCharacter(input) {
+    const raw = typeof input === 'string'
+        ? { tags: input }
+        : (isPlainObject(input) ? input : {});
+    const sm = clampStrength(raw.sm, 1);
+    const sc = clampStrength(raw.sc, sm);
+    return {
+        tags: typeof raw.tags === 'string' ? raw.tags : '',
+        model: typeof raw.model === 'string' ? raw.model : '',
+        // The token this LoRA was trained to answer to. Optional: plenty of
+        // character LoRAs need none.
+        keyword: typeof raw.keyword === 'string' ? raw.keyword : '',
+        on: raw.on !== false,
+        bases: normalizeBases(raw.bases),
+        sm,
+        sc,
+        linked: raw.linked === undefined ? sm === sc : raw.linked !== false && sm === sc,
+    };
+}
+
+/** Bring the whole stored map up to the current shape, names trimmed. */
+export function normalizeCharacters(input) {
+    const out = {};
+    for (const [name, value] of Object.entries(isPlainObject(input) ? input : {})) {
+        const key = String(name).trim();
+        if (key) out[key] = normalizeCharacter(value);
+    }
+    return out;
+}
+
+/** A character with nothing stored at all — neither tags nor a usable LoRA. */
+export function characterIsEmpty(record) {
+    const c = normalizeCharacter(record);
+    return c.tags.trim() === '' && c.model === '';
+}
+
+/**
+ * Would this character's LoRA load for a config on `baseModel`?
+ *
+ * As with trigger LoRAs, an empty `bases` is a real state and not a wildcard:
+ * the character has a LoRA the user has not said what it was trained for, so
+ * it fires for nothing and the panel marks it.
+ */
+export function characterLoraApplies(record, baseModel) {
+    const c = normalizeCharacter(record);
+    return c.on && c.model !== '' && c.bases.includes(baseModel);
 }
 
 // ── Modes ─────────────────────────────────────────────────
@@ -574,7 +649,7 @@ export function normalizeSettings(input) {
     raw.promptTemplates = raw.promptTemplates
         .filter(isPlainObject)
         .map(t => ({ ...t, id: typeof t.id === 'string' && t.id ? t.id : makeId('tpl') }));
-    if (!isPlainObject(raw.characterTags)) raw.characterTags = {};
+    raw.characterTags = normalizeCharacters(raw.characterTags);
     raw.triggerLoras = (Array.isArray(raw.triggerLoras) ? raw.triggerLoras : [])
         .filter(isPlainObject).map(normalizeTriggerLora);
 

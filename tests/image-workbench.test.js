@@ -234,3 +234,31 @@ test('an unrecorded image falls through to the active config', () => {
     assert.equal(read.recorded, false);
     assert.equal(read.configId, null, 'no record means no config either');
 });
+
+// ── Character rows on the record ──────────────────────────
+
+test('a recorded character row keeps who it belongs to and the keyword used', () => {
+    const stack = [rule({ model: 'c.safetensors', origin: 'character', char: 'Celeste', keyword: 'c3l3st3' })];
+    const record = buildImageRecord({ basePrompt: 'c3l3st3, blue hair', rules: stack, seed: 7, configId: 'c1' });
+    assert.equal(record.stack[0].char, 'Celeste');
+    assert.equal(record.stack[0].keyword, 'c3l3st3');
+
+    const reopened = readImageRecord({ bimgRecord: record });
+    assert.equal(reopened.stack[0].char, 'Celeste');
+});
+
+test('Save writes style rows only: a character row is not the config’s', () => {
+    const stack = [
+        rule({ id: 'a', model: 'style.safetensors', origin: 'style' }),
+        rule({ id: 'b', model: 'c.safetensors', origin: 'character', char: 'Celeste' }),
+    ];
+    assert.deepEqual(styleRowsOf(stack).map(r => r.id), ['a']);
+    // And a character row never counts as a difference from the config.
+    assert.equal(stackDiffers(stack, [stack[0]]), false);
+    assert.equal(changedRuleIds(stack, [stack[0]]).size, 0);
+});
+
+test('a character row applies to any prompt, so it counts in the summary', () => {
+    const stack = [rule({ model: 'c.safetensors', origin: 'character', char: 'Celeste' })];
+    assert.deepEqual(stackSummary(stack, 'nothing names her'), { total: 1, active: 1 });
+});

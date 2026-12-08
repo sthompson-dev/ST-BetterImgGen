@@ -1811,3 +1811,130 @@ select.better-img-gen-base-add {
     flex: 0 0 210px;
     width: 210px;
 }
+
+
+/* ── Character LoRAs ───────────────────────────────────── */
+
+/* The LoRA half of a character card: one block, inside the card, so a
+   character is one thing on screen and not two. */
+.better-img-gen-char-lora {
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    background: #1e1b18;
+    padding: 10px 11px;
+    margin-top: 4px;
+}
+
+.better-img-gen-char-lora-head {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #8a7a60;
+    margin-bottom: 9px;
+}
+
+.better-img-gen-char-lora-add {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+}
+
+.better-img-gen-char-lora-add:hover {
+    border-color: #e08a4e;
+    color: #e08a4e;
+    background: none;
+}
+
+/* Whether this character's LoRA can load for the config on screen. */
+.better-img-gen-badge.better-img-gen-char-badge.on {
+    background: #3a2d1f;
+    color: #e08a4e;
+}
+
+.better-img-gen-badge.better-img-gen-char-badge.other {
+    background: #2a2a38;
+    color: #8a8aa0;
+}
+
+.better-img-gen-badge.better-img-gen-char-badge.never {
+    background: #4a2a2a;
+    color: #ff8080;
+}
+
+/* ── Workbench stack sections ──────────────────────────── */
+
+.better-img-gen-wb-sect {
+    margin-bottom: 11px;
+}
+
+.better-img-gen-wb-sect[hidden] {
+    display: none;
+}
+
+.better-img-gen-wb-sect-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 3px 0 5px;
+    border-bottom: 1px solid #3d3530;
+    margin-bottom: 6px;
+}
+
+.better-img-gen-wb-sect-name {
+    font-size: 11px;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    color: #f0dcc0;
+}
+
+.better-img-gen-wb-sect.style .better-img-gen-wb-sect-name { color: #c79ad4; }
+.better-img-gen-wb-sect.trigger .better-img-gen-wb-sect-name { color: #d8b060; }
+.better-img-gen-wb-sect.character .better-img-gen-wb-sect-name { color: #8fc89a; }
+
+.better-img-gen-wb-sect-count {
+    font-size: 10px;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-sect-note {
+    font-size: 10px;
+    line-height: 1.55;
+    color: #8a7a60;
+    margin: 0 0 7px;
+}
+
+.better-img-gen-wb-sect-empty {
+    font-size: 10.5px;
+    color: #8a7a60;
+    font-style: italic;
+    padding: 2px 0 6px;
+}
+
+/* A coloured edge carries the section down the rows, so a row still says
+   where it came from once the heading has scrolled away. */
+.better-img-gen-wb-sect.style .better-img-gen-wb-row { border-left: 2px solid #6a4f72; }
+.better-img-gen-wb-sect.trigger .better-img-gen-wb-row { border-left: 2px solid #6a5430; }
+.better-img-gen-wb-sect.character .better-img-gen-wb-row { border-left: 2px solid #41663f; }
+.better-img-gen-wb-sect.style .better-img-gen-wb-row.changed { border-left-color: #e08a4e; }
+
+.better-img-gen-wb-badge.character {
+    color: #8fc89a;
+    border-color: #41663f;
+}
+
+/* Something the workbench shows but does not let you edit here. */
+.better-img-gen-wb-readonly {
+    font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 3px;
+    background: #1e1b18;
+    border: 1px solid #3d3530;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-readonly b {
+    color: #e08a4e;
+    font-weight: normal;
+}

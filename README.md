@@ -13,6 +13,7 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 - **LoRA Themes** — Describe a trigger LoRA with **Use when** and the LLM is told about it through `[[loras]]` before it writes the prompt, so it aims at that keyword deliberately instead of hitting it by chance
 - **Image Workbench** — an advanced edit screen on every generated image: the image and its attempts beside the prompt, the seed and the LoRA stack. Tweak, regenerate and compare, with the seed locked so a difference is your edit and not new noise; attempts are held in the screen until you accept one, and the stack you arrive at can be saved back over that of the config the image was made under
 - **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
+- **Character LoRAs** — Give a character a LoRA of their own and it loads whenever they turn up in a prompt, with its keyword injected where their tags go rather than at the front of the prompt
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
 - **Wand Menu** — Generate, configure and manage character tags from the extensions bar
 
@@ -116,9 +117,11 @@ The image and every attempt you make sit beside the prompt, the seed and the LoR
 - Activation tags are re-derived from the active rows on every attempt, so swapping a LoRA never leaves the
   previous one's tags behind in the prompt
 - Attempts are held in the screen — nothing reaches the chat, or SillyTavern's image store, until **Accept**
+- The stack is grouped into **Style**, **Triggered** and **Character**. That order is the order the LoRAs
+  are chained in, so ↑ and ↓ move a row within its own section only
 - **Save style LoRAs to config** writes the config's own rows back over that config's — named on the
-  button, since a re-render follows the image rather than the chat. The trigger LoRAs in the stack are
-  universal and are left alone: what you change on them applies to this image only
+  button, since a re-render follows the image rather than the chat. The trigger and character rows are
+  left alone: what you change on them applies to this image only
 
 Images generated before this version carry no stack, so the workbench falls back to the active config's and
 says so.
@@ -127,12 +130,12 @@ says so.
 
 LoRAs live in two places, and where one lives is what decides how it fires.
 
-| | Style LoRAs | Trigger LoRAs |
-|---|---|---|
-| Where | Per config, under 🎨 Style LoRAs | Universal, under ⚡ Trigger LoRAs |
-| Fires | On every image that config makes | When one of its keywords is in the prompt |
-| Scoped by | The config it belongs to | The **base models** it is ticked for |
-| Saved | With the config, on Save | Immediately, like the other universal panels |
+| | Style LoRAs | Trigger LoRAs | Character LoRAs |
+|---|---|---|---|
+| Where | Per config, under 🎨 Style LoRAs | Universal, under ⚡ Trigger LoRAs | On the character, under 👤 Characters |
+| Fires | On every image that config makes | When one of its keywords is in the prompt | When that character is named in the prompt |
+| Scoped by | The config it belongs to | The **base models** it is ticked for | The **base models** it is ticked for |
+| Saved | With the config, on Save | Immediately, like the other universal panels | Immediately, with the character |
 
 A style LoRA is the config's look. A trigger LoRA is content — a dungeon, an action, a costume — and it is
 the same idea whatever checkpoint you are on, so it is set up once and every config can use it.
@@ -144,13 +147,35 @@ fires* in red rather than silently doing nothing. Have the same concept as two f
 both as rows with the same keywords: both load for the configs they cover, and the LLM is still told about
 the theme once.
 
-**Order.** For one image the stack is the config's style LoRAs, in panel order, followed by the trigger
-LoRAs that fired, in theirs. Activation tags are prepended to the prompt in the same order.
+**Order.** For one image the stack is the config's style LoRAs, in panel order, then the trigger LoRAs
+that fired, in theirs, then one row per character the prompt named. Activation tags are prepended to the
+prompt in the same order; a character's keyword is the exception and goes in beside their tags.
 
 **Upgrading.** Existing keyword rows are moved out of your configs into the universal list on first load.
 The same LoRA file set up in two configs becomes one row: the union of its keywords and of the base models
 of the configs it came from, the first condition written, and the first row's strengths. You are told how
 many moved and how many merged — check their base models afterwards.
+
+### Character LoRAs
+
+A character may hold one LoRA, set under 👤 Characters next to their tags. It loads whenever that
+character is named in a prompt, and its **keyword** goes into the prompt at the point their tags are
+substituted — `[[Celeste]]` becomes `c3l3st3, blue hair, green eyes` — rather than at the front with the
+other LoRAs' activation tags. In an image of two people a token at the front belongs to nobody; beside her
+tags it has a chance of binding to her.
+
+- **Base models** gate it exactly as they gate a trigger LoRA. A config on another base still gets the
+  tags and simply skips the LoRA; a character with no base ticked is marked *no base · never loads*
+- **Tags are optional.** A character whose LoRA carries the likeness needs none, and an empty tag box with
+  a LoRA set is treated as a complete setup — no "no stored tags" warning when an image is generated
+- **Two characters, two LoRAs** both load, and you are told, because two likenesses in one image tend to
+  bleed into each other. Switch one off for a single attempt in the workbench
+- **Danbooru-tag configs only.** A prose config never substitutes stored tags, and the keyword goes in at
+  that substitution, so no character LoRA loads for one
+
+Because the substitution is the only moment a character can be recognised — a step later their name *is*
+the tags — the row is recorded against the image. Re-renders, swipes and the workbench all rebuild the
+same stack from it.
 
 ### Telling the LLM which LoRA themes exist
 

@@ -9,7 +9,7 @@ import {
     applyLoraStack, markLikelyTriggers, PIXAROMA_CLASS, PIXAROMA_STATE_INPUT,
     buildLoraGuidance, loraGuidanceLines, loraGuidanceEntries,
     guidedTriggerLoras, unnameableTriggerLoras, deadTriggerLoras,
-    composeStack, eligibleTriggerLoras, isTriggerRow,
+    composeStack, eligibleTriggerLoras, isTriggerRow, characterStackRows, stackRowKind,
 } from '../lora-stack.js';
 import { createStyleRule, createTriggerLora, normalizeStackRow } from '../settings-model.js';
 
@@ -659,4 +659,73 @@ test('composing with no trigger list, or none eligible, leaves the style rows al
     assert.deepEqual(composeStack(style, undefined, BASE).map(r => r.model), ['a.safetensors']);
     assert.deepEqual(composeStack(style, [], BASE).map(r => r.model), ['a.safetensors']);
     assert.deepEqual(composeStack(undefined, undefined, BASE), []);
+});
+
+// ── Character rows ────────────────────────────────────────
+
+const fired = (over) => ({
+    name: 'Celeste',
+    tags: 'blue hair',
+    model: 'chars/celeste.safetensors',
+    keyword: 'c3l3st3',
+    bases: ['illustrious'],
+    sm: 0.85,
+    sc: 0.7,
+    linked: false,
+    on: true,
+    ...over,
+});
+
+test('a character row carries the character and the strengths, and no activation tags', () => {
+    const [row] = characterStackRows([fired()]);
+    assert.equal(row.origin, 'character');
+    assert.equal(row.char, 'Celeste');
+    assert.equal(row.keyword, 'c3l3st3');
+    assert.equal(row.model, 'chars/celeste.safetensors');
+    assert.equal(row.sm, 0.85);
+    assert.equal(row.sc, 0.7);
+    // The keyword went into the prompt where her tags were substituted.
+    // Prepending it again as an activation tag would double its weight.
+    assert.equal(row.triggers, '');
+});
+
+test('a character row gets the same id every time, so an image lines up with the store', () => {
+    const once = characterStackRows([fired({ name: 'Lady Celeste' })])[0].id;
+    const twice = characterStackRows([fired({ name: 'Lady Celeste' })])[0].id;
+    assert.equal(once, twice);
+    assert.notEqual(once, characterStackRows([fired()])[0].id);
+});
+
+test('a character with no file is not a row', () => {
+    assert.deepEqual(characterStackRows([fired({ model: '' })]), []);
+});
+
+test('a character row applies whatever the prompt says, because the name is gone from it', () => {
+    const rows = characterStackRows([fired()]);
+    assert.equal(isTriggerRow(rows[0]), false);
+    assert.equal(selectActiveLoras(rows, 'nothing here names her').length, 1);
+    assert.equal(stackRowKind(rows[0]), 'character');
+});
+
+test('Q29 + character last: style, then the triggers its base allows, then characters', () => {
+    const style = [createStyleRule({ model: 'style.safetensors' })];
+    const triggers = [
+        createTriggerLora({ model: 'dungeon.safetensors', bases: ['illustrious'], keywords: 'dungeon' }),
+        createTriggerLora({ model: 'pony-only.safetensors', bases: ['pony'], keywords: 'dungeon' }),
+    ];
+    const stack = composeStack(style, triggers, 'illustrious', characterStackRows([fired()]));
+    assert.deepEqual(stack.map(r => r.origin), ['style', 'trigger', 'character']);
+    assert.deepEqual(stack.map(r => r.model), [
+        'style.safetensors', 'dungeon.safetensors', 'chars/celeste.safetensors',
+    ]);
+});
+
+test('composeStack without character rows is unchanged', () => {
+    const stack = composeStack([createStyleRule({ model: 'style.safetensors' })], [], 'illustrious');
+    assert.deepEqual(stack.map(r => r.origin), ['style']);
+});
+
+test('the console line names the character behind the row', () => {
+    const stack = characterStackRows([fired()]);
+    assert.match(describeLoraStack(stack), /\(character: Celeste\)/);
 });

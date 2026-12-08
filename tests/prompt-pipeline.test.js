@@ -81,10 +81,112 @@ test('pass 2 under prose injects nothing and strips brackets silently', () => {
 
 test('pass 3 prepends the style prefix after substitution', () => {
     const result = assemblePositivePrompt('[[Celeste]], smiling', {
-        characterTags: { Celeste: 'blue hair' }, dialect: 'tags', stylePrefix: 'masterpiece, ',
+        characters: { Celeste: 'blue hair' }, dialect: 'tags', stylePrefix: 'masterpiece, ',
     });
-    assert.deepEqual(result, { prompt: 'masterpiece, blue hair, smiling', unmatched: [] });
+    assert.deepEqual(result, { prompt: 'masterpiece, blue hair, smiling', unmatched: [], fired: [] });
     assert.equal(assemblePositivePrompt('', { dialect: 'tags' }).prompt, '');
+});
+
+// ── Character LoRAs ───────────────────────────────────────
+//
+// The keyword goes in where the tags are substituted, which is also the only
+// moment a character can be recognised at all: a step later their name *is*
+// the tags.
+
+/** A character with a LoRA for Illustrious. */
+const CELESTE = {
+    tags: 'blue hair, green eyes',
+    model: 'chars/celeste.safetensors',
+    keyword: 'c3l3st3',
+    bases: ['illustrious'],
+    sm: 0.85,
+    sc: 0.85,
+    linked: true,
+    on: true,
+};
+
+test('a character LoRA puts its keyword in front of that character’s tags', () => {
+    const { text, fired } = resolveCharacterPlaceholders(
+        '1girl, [[Celeste]], smiling', { Celeste: CELESTE }, 'tags', 'illustrious',
+    );
+    assert.equal(text, '1girl, c3l3st3, blue hair, green eyes, smiling');
+    assert.deepEqual(fired.map(c => c.name), ['Celeste']);
+});
+
+test('a LoRA for another base is skipped, and the tags still go in', () => {
+    const { text, fired, unmatched } = resolveCharacterPlaceholders(
+        '[[Celeste]]', { Celeste: CELESTE }, 'tags', 'pony',
+    );
+    assert.equal(text, 'blue hair, green eyes');
+    assert.deepEqual(fired, []);
+    assert.deepEqual(unmatched, []);
+});
+
+test('a LoRA with no base ticked never fires', () => {
+    const { text, fired } = resolveCharacterPlaceholders(
+        '[[Celeste]]', { Celeste: { ...CELESTE, bases: [] } }, 'tags', 'illustrious',
+    );
+    assert.equal(text, 'blue hair, green eyes');
+    assert.deepEqual(fired, []);
+});
+
+test('a switched-off LoRA never fires', () => {
+    const { fired } = resolveCharacterPlaceholders(
+        '[[Celeste]]', { Celeste: { ...CELESTE, on: false } }, 'tags', 'illustrious',
+    );
+    assert.deepEqual(fired, []);
+});
+
+test('a character with a LoRA but no tags fires, and is not reported missing', () => {
+    const { text, fired, unmatched } = resolveCharacterPlaceholders(
+        '[[Davan]] on a rampart', { Davan: { ...CELESTE, tags: '' } }, 'tags', 'illustrious',
+    );
+    assert.equal(text, 'c3l3st3 on a rampart');
+    assert.deepEqual(fired.map(c => c.name), ['Davan']);
+    assert.deepEqual(unmatched, []);
+});
+
+test('a character with neither tags nor a keyword is still reported missing', () => {
+    const { text, fired, unmatched } = resolveCharacterPlaceholders(
+        '[[Davan]]', { Davan: { ...CELESTE, tags: '', keyword: '' } }, 'tags', 'illustrious',
+    );
+    assert.equal(text, 'Davan');
+    assert.deepEqual(fired.map(c => c.name), ['Davan']);
+    assert.deepEqual(unmatched, ['Davan']);
+});
+
+test('a character named twice fires once', () => {
+    const { fired } = resolveCharacterPlaceholders(
+        '[[Celeste]] and [[celeste]]', { Celeste: CELESTE }, 'tags', 'illustrious',
+    );
+    assert.equal(fired.length, 1);
+});
+
+test('two characters both fire, in the order they are named', () => {
+    const { text, fired } = resolveCharacterPlaceholders(
+        '[[Marathe]] beside [[Celeste]]',
+        { Celeste: CELESTE, Marathe: { ...CELESTE, tags: 'red hair', keyword: 'marathexl' } },
+        'tags',
+        'illustrious',
+    );
+    assert.equal(text, 'marathexl, red hair beside c3l3st3, blue hair, green eyes');
+    assert.deepEqual(fired.map(c => c.name), ['Marathe', 'Celeste']);
+});
+
+test('a prose config neither substitutes tags nor fires a character LoRA', () => {
+    const { text, fired } = resolveCharacterPlaceholders(
+        '[[Celeste]] stands in the rain.', { Celeste: CELESTE }, 'prose', 'illustrious',
+    );
+    assert.equal(text, 'Celeste stands in the rain.');
+    assert.deepEqual(fired, []);
+});
+
+test('a stored tag string still works, and brings no LoRA with it', () => {
+    const { text, fired } = resolveCharacterPlaceholders(
+        '[[Celeste]]', { Celeste: 'blue hair' }, 'tags', 'illustrious',
+    );
+    assert.equal(text, 'blue hair');
+    assert.deepEqual(fired, []);
 });
 
 // ── [[loras]]: the LoRA theme list ────────────────────────

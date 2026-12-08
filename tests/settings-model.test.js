@@ -5,6 +5,7 @@ import {
     normalizeSettings, createSettingsView, getActiveConfig, createConfig,
     createStyleRule, createTriggerLora, normalizeStackRow, normalizeBases,
     PER_CONFIG_KEYS, FIXED_MODES, SETTINGS_VERSION, BASE_MODELS,
+    normalizeCharacter, normalizeCharacters, characterLoraApplies, characterIsEmpty,
 } from '../settings-model.js';
 
 /** A v1 store as it looks after real use: tuned values, an edited and an extra template. */
@@ -97,10 +98,15 @@ test('v1 migration deletes the consumed flat keys and the ghost generationModes'
 test('universal values stay at the top level untouched', () => {
     const v1 = v1Fixture();
     const { settings } = normalizeSettings(v1);
-    for (const key of ['comfyuiUrl', 'editBeforeGenerate', 'characterTagGenPrompt', 'characterTags',
+    for (const key of ['comfyuiUrl', 'editBeforeGenerate', 'characterTagGenPrompt',
         'cachedModels', 'cachedSamplers', 'cachedSchedulers', 'cachedLoRAs', 'cacheTimestamp']) {
         assert.deepEqual(settings[key], v1[key], key);
     }
+    // A character is a record now, not a bare tag string, and the string it
+    // used to be is read as that record's tags.
+    assert.deepEqual(settings.characterTags.Celeste, {
+        tags: 'blue hair, green eyes', model: '', keyword: '', on: true, bases: [], sm: 1, sc: 1, linked: true,
+    });
     assert.deepEqual(settings.promptTemplates.map(t => t.instruction), v1.promptTemplates.map(t => t.instruction));
     assert.ok(settings.promptTemplates.every(t => typeof t.id === 'string' && t.id), 'templates get stable ids');
 });
@@ -437,4 +443,50 @@ test('a stack row works out how it fires from origin, or from a recorded mode', 
     assert.equal(normalizeStackRow({ mode: 'always', keywords: 'x' }).origin, 'style');
     assert.equal(normalizeStackRow({ keywords: 'dungeon' }).origin, 'trigger', 'no mode, but keywords');
     assert.equal(normalizeStackRow({}).origin, 'style');
+});
+
+// ── Character records ─────────────────────────────────────
+
+test('a stored tag string reads as a record with those tags', () => {
+    assert.deepEqual(normalizeCharacter('blue hair'), {
+        tags: 'blue hair', model: '', keyword: '', on: true, bases: [], sm: 1, sc: 1, linked: true,
+    });
+});
+
+test('an absent record is a usable empty one', () => {
+    assert.equal(normalizeCharacter(undefined).tags, '');
+    assert.equal(characterIsEmpty(undefined), true);
+    assert.equal(characterIsEmpty({ model: 'c.safetensors' }), false);
+});
+
+test('mismatched strengths unlink themselves, as they do on a LoRA row', () => {
+    assert.equal(normalizeCharacter({ sm: 0.8, sc: 0.5 }).linked, false);
+    assert.equal(normalizeCharacter({ sm: 0.8, sc: 0.8 }).linked, true);
+});
+
+test('unknown base ids are dropped, and the rest kept in BASE_MODELS order', () => {
+    const c = normalizeCharacter({ bases: ['pony', 'not-a-base', 'sdxl'] });
+    assert.deepEqual(c.bases, BASE_MODELS.filter(id => id === 'pony' || id === 'sdxl'));
+});
+
+test('names are trimmed, and a blank name is not a character', () => {
+    assert.deepEqual(Object.keys(normalizeCharacters({ '  Celeste ': 'blue hair', '  ': 'x' })), ['Celeste']);
+});
+
+test('a character LoRA applies only when it is on, chosen, and ticked for the base', () => {
+    const c = { model: 'c.safetensors', bases: ['illustrious'], on: true };
+    assert.equal(characterLoraApplies(c, 'illustrious'), true);
+    assert.equal(characterLoraApplies(c, 'pony'), false);
+    assert.equal(characterLoraApplies({ ...c, on: false }, 'illustrious'), false);
+    assert.equal(characterLoraApplies({ ...c, model: '' }, 'illustrious'), false);
+    // An empty base list is a real state, not a wildcard (Q26).
+    assert.equal(characterLoraApplies({ ...c, bases: [] }, 'illustrious'), false);
+});
+
+test('a character row keeps its character through normalizeStackRow', () => {
+    const row = normalizeStackRow({ model: 'c.safetensors', origin: 'character', char: 'Celeste', keyword: 'c3' });
+    assert.equal(row.char, 'Celeste');
+    assert.equal(row.keyword, 'c3');
+    // A style row grows neither field.
+    assert.equal('char' in normalizeStackRow({ model: 'c.safetensors', origin: 'style' }), false);
 });

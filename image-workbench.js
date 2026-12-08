@@ -30,7 +30,8 @@ export const RECORD_VERSION = 1;
  *
  * `origin` comes along because it is what says how a row applies once the
  * stack is away from the panels that produced it: a style row always applies,
- * a trigger row waits for its keyword. It is also what lets "Save stack to
+ * a trigger row waits for its keyword, a character row always applies because
+ * the character that brought it in has already become tags in the prompt. It is also what lets "Save stack to
  * config" tell apart the rows it owns from the universal ones it must not
  * touch (Q28). The base models are deliberately left behind — gating happened
  * when the stack was composed, and re-deciding it later would silently drop a
@@ -38,7 +39,7 @@ export const RECORD_VERSION = 1;
  */
 function trimRule(rule) {
     const r = normalizeStackRow(rule);
-    return {
+    const row = {
         id: r.id,
         model: r.model,
         on: r.on,
@@ -49,6 +50,14 @@ function trimRule(rule) {
         linked: r.linked,
         triggers: r.triggers,
     };
+    // Which character brought the row in, and the keyword that went into the
+    // prompt for them. Display only, and unrecoverable later: by the time
+    // anything reads this back, the name in the prompt is a list of tags.
+    if (r.origin === 'character') {
+        row.char = r.char;
+        row.keyword = r.keyword;
+    }
+    return row;
 }
 
 /** The rows of a stack that belong to the config: the ones Save writes back. */
