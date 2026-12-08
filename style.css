@@ -2053,3 +2053,97 @@ select.better-img-gen-base-add {
     text-transform: none;
     letter-spacing: 0;
 }
+
+/* ── The Character block of a character test ──────────────
+   Only the test screen has one. Tinted green and ruled down its left edge to
+   say what the stack sections already say with that colour: this is the
+   character's, not the config's and not this image's. */
+
+.better-img-gen-wb-char {
+    border: 1px solid #41663f;
+    border-left-width: 3px;
+    border-radius: 3px;
+    background: #22291f;
+    padding: 10px 11px 11px;
+    margin-bottom: 16px;
+}
+
+.better-img-gen-wb-char[hidden] {
+    display: none;
+}
+
+.better-img-gen-wb-char .better-img-gen-wb-block-head {
+    margin-bottom: 4px;
+}
+
+.better-img-gen-wb-who {
+    color: #8fc89a;
+}
+
+.better-img-gen-wb-char-sub {
+    font-size: 10.5px;
+    color: #8a7a60;
+    line-height: 1.55;
+    margin: 0 0 9px;
+}
+
+.better-img-gen-wb-char-sub code {
+    color: #8fc89a;
+}
+
+.better-img-gen-wb-char .better-img-gen-field > label {
+    color: #9aab92;
+}
+
+/* The character's LoRA, stated rather than edited: the file and its bases
+   belong to her card, and only her strength is tunable from here. */
+.better-img-gen-wb-lorabar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    padding: 6px 8px;
+    margin: 6px 0 10px;
+    background: #1b1f19;
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-lorabar b {
+    color: #d4c4a8;
+    font-weight: normal;
+}
+
+.better-img-gen-wb-saverow {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+}
+
+.better-img-gen-btn-char {
+    background: #2f4a30;
+    border-color: #41663f;
+    color: #d6ecd8;
+}
+
+.better-img-gen-btn-char:hover {
+    background: #3a5b3b;
+}
+
+/* A LoRA that cannot load for this config at all. */
+.better-img-gen-wb-badge.never {
+    color: #ff8080;
+    border-color: #6a3838;
+}
+
+/* The name coming through unreplaced, which is what the generation warns
+   about — worth reading as a fault rather than as text. */
+.better-img-gen-wb-derived .missing {
+    color: #ff8080;
+}
+
+.better-img-gen-field-hint.warn {
+    color: #d8b060;
+}

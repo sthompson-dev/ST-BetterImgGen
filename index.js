@@ -7,7 +7,7 @@
 import { extension_settings, getContext } from '../../../extensions.js';
 import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '../../../../script.js';
 import {
-    normalizeSettings, createSettingsView, getActiveConfig, makeId,
+    normalizeSettings, createSettingsView, createDraftView, getActiveConfig, makeId,
     createStyleRule, createTriggerLora, splitLoraList,
     normalizeCharacter, characterLoraApplies, withLoraLabel,
     LORA_STRENGTH_MIN, LORA_STRENGTH_MAX, BASE_MODELS,
@@ -17,7 +17,10 @@ import {
     validateConfigName, uniqueName, addConfig, duplicateConfig, renameConfig, deleteConfig,
     addMode, removeMode, loadTemplateIntoMode, serverOptions, missingServerValues,
 } from './config-draft.js';
-import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt } from './prompt-pipeline.js';
+import {
+    missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositivePrompt,
+    buildCharacterTestScene, resolveCharacterTest,
+} from './prompt-pipeline.js';
 import {
     selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack, composeStack,
     pendingLoraTriggers, loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
@@ -2033,18 +2036,92 @@ function openImageWorkbench(messageId) {
     const config = configById(state.configId) || savedActiveConfig();
 
     workbench = {
+        mode: 'image',
         messageId,
         session,
         recorded: state.recorded,
         configId: config?.id || null,
+        char: null,
         busy: false,
         $el: null,
     };
 
+    mountWorkbench(`Edit Image — ${config?.name || 'no config'}`);
+}
+
+/**
+ * Open the same screen with no image in it, to see what one character's tags
+ * and LoRA actually render.
+ *
+ * Opened from the Characters panel, so the config it runs through is the
+ * *draft* the settings modal is holding, not the saved one: a test of a base
+ * model or style prefix you have just changed and not yet saved is the test
+ * you meant to run.
+ *
+ * There is nothing to test under a prose config. The `[[Name]]` substitution
+ * is the whole mechanism by which stored tags and character LoRAs reach an
+ * image, and prose configs do not run it, so the screen would show an empty
+ * stack and a scene with a bare name in it and call that a result.
+ */
+function openCharacterTest(name, { tags } = {}) {
+    if (workbench) {
+        workbench.$el.dialog('moveToTop');
+        return;
+    }
+    const config = configDraft || savedActiveConfig();
+    if (!config) {
+        toastr.error('There is no config to test through.');
+        return;
+    }
+    if (config.dialect !== 'tags') {
+        toastr.warning(`"${config.name}" writes natural language, so stored tags and character LoRAs are `
+            + 'never used by it. Test from a config set to Danbooru tags.');
+        return;
+    }
+
+    // What the card has in its tag box, which may be ahead of the store: the
+    // user types tags and reaches for this button before pressing Save Tags,
+    // and testing the old ones would be a quiet lie.
+    const record = normalizeCharacter({
+        ...getCharacter(name),
+        ...(typeof tags === 'string' ? { tags } : {}),
+    });
+    const scene = buildCharacterTestScene(name);
+    const { fired } = resolveCharacterTest(scene, name, record, {
+        dialect: config.dialect,
+        baseModel: config.baseModel,
+    });
+
+    workbench = {
+        mode: 'character',
+        messageId: null,
+        session: createSession({
+            basePrompt: scene,
+            // No seed worth holding until the first attempt has rolled one,
+            // and a likeness is better judged across compositions anyway.
+            seed: -1,
+            locked: false,
+            stack: composeStack(config.loraRules || [], getTriggerLoras(),
+                config.baseModel, characterStackRows(fired)),
+        }),
+        recorded: true,
+        configId: config.id,
+        // The working copy of what is stored for her. Nothing here reaches the
+        // store until Save, so a sitting that is closed leaves her as she was.
+        char: { name, work: { tags: record.tags, keyword: record.keyword } },
+        busy: false,
+        $el: null,
+    };
+
+    mountWorkbench(`Test image — ${name}`);
+}
+
+/** Put the workbench on screen for whichever mode `workbench` was built for. */
+function mountWorkbench(title) {
     document.body.insertAdjacentHTML('beforeend', workbenchHtml());
     workbench.$el = $(`#${WORKBENCH_ID}`).dialog({
         dialogClass: 'better-img-gen-dialog',
-        title: `Edit Image — ${config?.name || 'no config'}`,
+        title,
         width: Math.min(1120, Math.max(820, window.innerWidth - 80)),
         height: Math.min(760, Math.max(560, window.innerHeight - 80)),
         modal: true,
@@ -2059,6 +2136,60 @@ function openImageWorkbench(messageId) {
 
     wireWorkbench($(`#${WORKBENCH_ID}`));
     renderWorkbench();
+}
+
+/** Is this a character test rather than an edit of an image in the chat? */
+function isCharacterTest() {
+    return workbench?.mode === 'character';
+}
+
+/**
+ * The character as the test screen currently has her: what is stored, with
+ * the two fields the screen edits laid over it.
+ */
+function testCharacterRecord() {
+    const { name, work } = workbench.char;
+    return normalizeCharacter({ ...getCharacter(name), tags: work.tags, keyword: work.keyword });
+}
+
+/**
+ * The test's scene run through passes 2 and 3, as a generation would run it.
+ *
+ * Re-derived on every keystroke rather than held: the tags are being edited,
+ * and a cached resolution is a screen describing the character as she was a
+ * moment ago.
+ */
+function testResolution() {
+    const config = workbenchConfig();
+    return resolveCharacterTest(
+        workbench.session.draft.basePrompt, workbench.char.name, testCharacterRecord(), {
+            dialect: config?.dialect,
+            baseModel: config?.baseModel,
+            stylePrefix: config?.stylePrefix || '',
+        });
+}
+
+/**
+ * The text the LoRA stack matches against and ComfyUI receives.
+ *
+ * In an image edit the prompt box holds the prompt itself. In a test it holds
+ * a scene with `[[Name]]` still in it, which has to be resolved before
+ * anything looks at it: trigger keywords must match her tags, not her name.
+ */
+function workbenchPrompt() {
+    return isCharacterTest() ? testResolution().prompt : workbench.session.draft.basePrompt;
+}
+
+/**
+ * The settings a test generates through: the draft's per-config values when
+ * the modal is holding one for this config, so what is on screen is what is
+ * rendered.
+ */
+function workbenchSettings() {
+    if (isCharacterTest() && workbenchConfig() === configDraft) {
+        return createDraftView(getStoredSettings(), configDraft);
+    }
+    return settingsFor(workbench.configId);
 }
 
 /**
@@ -2091,10 +2222,18 @@ function workbenchHtml() {
                         <div class="better-img-gen-wb-notice" id="bimg-wb-notice" hidden></div>
 
                         <div class="better-img-gen-wb-block">
-                            <div class="better-img-gen-wb-block-head"><h3>Prompt</h3></div>
+                            <div class="better-img-gen-wb-block-head">
+                                <h3 id="bimg-wb-prompt-head">Prompt</h3>
+                                <span class="better-img-gen-wb-spacer"></span>
+                                <button class="better-img-gen-btn better-img-gen-btn-small"
+                                        id="bimg-wb-scene-reset" hidden>Reset scene</button>
+                            </div>
                             <textarea class="better-img-gen-textarea" id="bimg-wb-prompt" rows="6"></textarea>
+                            <p class="better-img-gen-field-hint" id="bimg-wb-scene-hint" hidden></p>
                             <div class="better-img-gen-wb-derived" id="bimg-wb-derived"></div>
                         </div>
+
+                        <div class="better-img-gen-wb-char" id="bimg-wb-char" hidden></div>
 
                         <div class="better-img-gen-wb-block">
                             <div class="better-img-gen-wb-block-head"><h3>Seed</h3></div>
@@ -2165,6 +2304,56 @@ const wbOrigin = (rule) => rule?.origin || 'style';
 const wbSectionOf = (rule) => WB_SECTIONS.find(s => s.key === wbOrigin(rule)) || WB_SECTIONS[0];
 const wbRowsOf = (stack, key) => (stack || []).filter(r => wbOrigin(r) === key);
 
+/**
+ * What a section is, said for the screen it is on.
+ *
+ * A test's rows did not come off an image — they are the config's as it
+ * stands in the draft, and the trigger rows match the character's own tags,
+ * which is the surprise worth naming before it turns up in a render.
+ */
+function wbSectionNote(section) {
+    if (!isCharacterTest()) return section.note;
+    if (section.key === 'style') {
+        return 'This config’s own look, as the settings modal currently has it. The only rows the button '
+            + 'below writes back.';
+    }
+    if (section.key === 'trigger') {
+        return 'Universal rows this config’s base model allows. They apply while one of their keywords is '
+            + 'in the prompt — and the tags below count, so a tag of hers can pull one in.';
+    }
+    return `${escapeHtml(workbench.char.name)}’s own LoRA, the row this test is for. Her keyword is already `
+        + 'in the prompt, sitting with her tags — nothing is prepended.';
+}
+
+/**
+ * Why a section has nothing in it.
+ *
+ * A test's Character section is the one place this is worth more than a flat
+ * "none": the whole point of the screen is to find out whether her LoRA loads,
+ * and "No character in this prompt had a LoRA" is not an answer when the
+ * character is the thing being tested. Which of the two reasons it is —
+ * no file, or a file ticked for other base models — is exactly what the user
+ * came here to learn.
+ */
+function wbSectionEmpty(section) {
+    if (section.key !== 'character' || !isCharacterTest()) return section.empty;
+    const { name } = workbench.char;
+    const record = testCharacterRecord();
+    if (!record.model) {
+        return `${escapeHtml(name)} has no LoRA — her tags are the whole of her, which is a complete `
+            + 'setup. Nothing is reported missing when an image is generated.';
+    }
+    if (!record.on) {
+        return `${escapeHtml(name)}’s LoRA is switched off on her card, so it never loads. Turn it on `
+            + 'under 👤 Characters.';
+    }
+    const config = workbenchConfig();
+    return `${escapeHtml(name)}’s LoRA is ticked for `
+        + `<b>${escapeHtml(record.bases.length ? record.bases.map(baseModelLabel).join(', ') : 'no base model')}</b>, `
+        + `so it cannot load for a config on <b>${escapeHtml(baseModelLabel(config?.baseModel) || 'no base model')}</b>. `
+        + 'Her tags still go in; the likeness does not. Fix the ticked bases under 👤 Characters.';
+}
+
 /** One compact row of the workbench's stack. `i` and `len` are its section's. */
 function workbenchRow(rule, i, len, prompt, changed) {
     const character = wbOrigin(rule) === 'character';
@@ -2182,7 +2371,13 @@ function workbenchRow(rule, i, len, prompt, changed) {
         ? triggers.map(t => `<span class="better-img-gen-wb-tag">${escapeHtml(t)}</span>`).join('')
         : '<span class="better-img-gen-wb-tag none">none set</span>';
     const origin = character
-        ? `Brought in by ${escapeHtml(rule.char || 'a character')}. Changes here apply to this image only — to keep them, edit them under 👤 Characters.`
+        ? (isCharacterTest()
+            // In a test the row *is* the thing under test, and the Save button in the
+            // Character block above writes its strength back to her.
+            ? `${escapeHtml(rule.char || 'this character')}’s own LoRA. Its strength here is hers: “Save to `
+              + `${escapeHtml(rule.char || 'her')}” above writes it back. Switching the row off leaves it out of `
+              + 'this attempt only.'
+            : `Brought in by ${escapeHtml(rule.char || 'a character')}. Changes here apply to this image only — to keep them, edit them under 👤 Characters.`)
         : kw
             ? 'A universal trigger LoRA. Changes here apply to this image only — to keep them, edit it under ⚡ Trigger LoRAs.'
             : 'A style LoRA of this image’s config. The Save button below writes this row back.';
@@ -2221,9 +2416,10 @@ function workbenchRow(rule, i, len, prompt, changed) {
                     <div class="better-img-gen-wb-readonly">${rule.keyword
                         ? `Already in the prompt, with ${escapeHtml(rule.char)}’s tags: <b>${escapeHtml(rule.keyword)}</b>`
                         : 'This LoRA needs no keyword.'}</div>
-                    <div class="better-img-gen-field-hint">
-                        Edit it in the prompt box above, where it actually sits. Switching this row off drops the
-                        LoRA from this image only.
+                    <div class="better-img-gen-field-hint">${isCharacterTest()
+                        ? 'Edit it in the Character block above, where it belongs to her rather than to this attempt.'
+                        : 'Edit it in the prompt box above, where it actually sits. Switching this row off drops '
+                          + 'the LoRA from this image only.'}
                     </div>
                 </div>` : ''}
                 <div class="better-img-gen-field"${kw ? '' : ' hidden'}>
@@ -2259,8 +2455,159 @@ function workbenchRow(rule, i, len, prompt, changed) {
     `;
 }
 
-/** The config this image was made with, falling back to the active one. */
+// ── The Character block, shown only by a test ────────────
+
+/** The one character row in a test's stack, or null when her LoRA is not in it. */
+function testCharRow() {
+    return workbench.session.draft.stack.find(r => wbOrigin(r) === 'character') || null;
+}
+
+/**
+ * What the screen holds for her that the store does not, as a list of names
+ * for the Save button to report. Strength counts: it is hers, not this
+ * attempt's, so a test that tuned it and did not save it has unsaved work.
+ */
+function testCharChanges() {
+    const stored = getCharacter(workbench.char.name);
+    const { work } = workbench.char;
+    const row = testCharRow();
+    const out = [];
+    if (work.tags !== stored.tags) out.push('tags');
+    if (work.keyword !== stored.keyword) out.push('keyword');
+    if (row && (loraStrength(row.sm) !== loraStrength(stored.sm)
+        || loraClipStrength(row) !== loraClipStrength(stored)
+        || !!row.linked !== !!stored.linked)) out.push('strength');
+    return out;
+}
+
+/** The two fields a test edits, and everything that says what they will do. */
+function workbenchCharBlock() {
+    const { name, work } = workbench.char;
+    const config = workbenchConfig();
+    const record = testCharacterRecord();
+    const applies = characterLoraApplies(record, config?.baseModel);
+    const badge = !record.model
+        ? '<span class="better-img-gen-wb-badge">tags only</span>'
+        : applies
+            ? '<span class="better-img-gen-wb-badge character">LoRA loads here</span>'
+            : '<span class="better-img-gen-wb-badge never">LoRA cannot load</span>';
+
+    const lorabar = !record.model
+        ? `No character LoRA. <span class="better-img-gen-wb-spacer"></span>`
+          + '<span class="better-img-gen-field-hint">Add one on her card under 👤 Characters.</span>'
+        : `LoRA <b>${escapeHtml(loraName(record.model))}</b>`
+          + ` · trained for <b>${escapeHtml(record.bases.length
+              ? record.bases.map(baseModelLabel).join(', ') : 'nothing ticked')}</b>`
+          + '<span class="better-img-gen-wb-spacer"></span>'
+          + (applies
+              ? '<span class="better-img-gen-field-hint">Tune its strength on her row in the stack below.</span>'
+              : '<span class="better-img-gen-field-hint warn">Not chained for this config.</span>');
+
+    return `
+        <div class="better-img-gen-wb-block-head">
+            <h3>Character — <span class="better-img-gen-wb-who">${escapeHtml(name)}</span></h3>
+            <span class="better-img-gen-wb-spacer"></span>
+            ${badge}
+        </div>
+        <p class="better-img-gen-wb-char-sub">
+            What replaces <code>[[${escapeHtml(name)}]]</code> in the prompt above. Everything here is hers,
+            not this image’s — Save writes it to 👤 Characters, for every config.
+        </p>
+        <div class="better-img-gen-field">
+            <label>SD tags</label>
+            <textarea class="better-img-gen-textarea" id="bimg-wb-char-tags" rows="4"
+                      placeholder="Enter SD tags (comma-separated)...">${escapeHtml(work.tags)}</textarea>
+        </div>
+        <div class="better-img-gen-field">
+            <label>Keyword</label>
+            <input type="text" class="better-img-gen-input" id="bimg-wb-char-keyword"
+                   value="${escapeHtml(work.keyword)}" placeholder="the token this LoRA answers to"
+                   ${record.model ? '' : 'disabled'}>
+            <div class="better-img-gen-field-hint">
+                Goes in front of her tags rather than at the front of the prompt, so in an image of several
+                people it stays with her. Leave it empty for a LoRA that needs none.
+            </div>
+        </div>
+        <div class="better-img-gen-wb-derived" id="bimg-wb-char-derived"></div>
+        <div class="better-img-gen-wb-lorabar" id="bimg-wb-char-lorabar">${lorabar}</div>
+        <div class="better-img-gen-wb-saverow">
+            <button class="better-img-gen-btn better-img-gen-btn-small better-img-gen-btn-char"
+                    id="bimg-wb-char-save">👤 Save to ${escapeHtml(name)}</button>
+            <span class="better-img-gen-wb-dirty clean" id="bimg-wb-char-dirty"></span>
+        </div>
+    `;
+}
+
+/** The parts of the Character block that move as she is typed into. */
+function refreshTestCharacter() {
+    const { name } = workbench.char;
+    const { substitution, stored } = testResolution();
+    const record = testCharacterRecord();
+    const applies = characterLoraApplies(record, workbenchConfig()?.baseModel);
+
+    document.getElementById('bimg-wb-char-derived').innerHTML =
+        `<b>[[${escapeHtml(name)}]] becomes:</b> ${stored
+            ? escapeHtml(substitution)
+            : `<span class="missing">${escapeHtml(substitution)}</span>`}`
+        + `<div class="better-img-gen-field-hint">${!stored
+            ? 'Nothing is stored for her, so the bare name goes to ComfyUI — exactly what a chat asking '
+              + 'for her gets today.'
+            : applies
+                ? 'Keyword first, then tags, so the keyword rides with her.'
+                : record.model
+                    ? 'Her keyword is left out: a keyword with no LoRA behind it is a stray token.'
+                    : 'No LoRA, so no keyword — the tags carry her on their own.'}</div>`;
+
+    const changes = testCharChanges();
+    const dirty = document.getElementById('bimg-wb-char-dirty');
+    dirty.classList.toggle('clean', changes.length === 0);
+    dirty.textContent = changes.length
+        ? `● ${changes.join(', ')} changed, not stored yet`
+        : `Matches what is stored for ${name}`;
+}
+
+/**
+ * Write the screen's tags, keyword and strength back to the character.
+ *
+ * Live, with no confirm: the Characters panel this was opened from saves the
+ * same fields the same way, and a test that could not keep what it found
+ * would be a worse tool than the panel.
+ */
+function workbenchSaveCharacter() {
+    if (!isCharacterTest()) return;
+    const { name, work } = workbench.char;
+    const changes = testCharChanges();
+    if (!changes.length) {
+        toastr.info(`Nothing here differs from what is stored for ${name}.`);
+        return;
+    }
+
+    const row = testCharRow();
+    const patch = { tags: work.tags, keyword: work.keyword };
+    if (row) {
+        patch.sm = loraStrength(row.sm);
+        patch.sc = loraClipStrength(row);
+        patch.linked = !!row.linked;
+    }
+    saveCharacter(name, patch);
+
+    // The panel behind this screen is showing the old values in its own card.
+    refreshCharactersPanel();
+    renderWorkbench();
+    toastr.success(`Saved to ${name}: ${changes.join(', ')}.`);
+}
+
+/**
+ * The config this screen runs through: the one recorded on the image, falling
+ * back to the active one.
+ *
+ * A character test is the exception. It was opened from inside the settings
+ * modal, which is holding a draft of the very config being tested, so the
+ * draft is what the test must read — and what its Save button writes back to,
+ * since a write past the draft would be overwritten the moment the modal saved.
+ */
 function workbenchConfig() {
+    if (isCharacterTest() && configDraft?.id === workbench.configId) return configDraft;
     return configById(workbench?.configId) || savedActiveConfig();
 }
 
@@ -2271,6 +2618,24 @@ function renderWorkbench() {
     const attempt = currentAttempt(session);
     const saved = workbenchConfig()?.loraRules || [];
     const changed = changedRuleIds(draft.stack, saved);
+    // What the rows actually match against. In a test that is the scene with
+    // her tags already in it, not the scene with her name in it.
+    const prompt = workbenchPrompt();
+
+    // The Character block, and the wording the prompt box needs beside it.
+    const charEl = document.getElementById('bimg-wb-char');
+    charEl.hidden = !isCharacterTest();
+    if (isCharacterTest()) charEl.innerHTML = workbenchCharBlock();
+    document.getElementById('bimg-wb-prompt-head').textContent =
+        isCharacterTest() ? 'Test prompt' : 'Prompt';
+    document.getElementById('bimg-wb-scene-reset').hidden = !isCharacterTest();
+    const sceneHint = document.getElementById('bimg-wb-scene-hint');
+    sceneHint.hidden = !isCharacterTest();
+    if (isCharacterTest()) {
+        sceneHint.innerHTML = `<code>[[${escapeHtml(workbench.char.name)}]]</code> is replaced by the block `
+            + 'below, by the same pass a real generation uses. The scene around it is yours to change for '
+            + 'this sitting and is not stored.';
+    }
 
     // Image and caption
     const viewer = document.getElementById('bimg-wb-viewer');
@@ -2279,7 +2644,9 @@ function renderWorkbench() {
         ? `<img class="better-img-gen-wb-img" src="${escapeHtml(attempt.url)}" alt="">`
         : '';
 
-    const applied = selectActiveLoras(attempt?.stack || [], attempt?.basePrompt || '').length;
+    // A test's attempt records both the scene and what it resolved to; the
+    // rows fired against the latter.
+    const applied = selectActiveLoras(attempt?.stack || [], attempt?.resolved ?? attempt?.basePrompt ?? '').length;
     document.getElementById('bimg-wb-caption').innerHTML = attempt
         ? `<span class="better-img-gen-wb-pill">attempt ${attempt.n}</span>`
           + `<span>seed <b>${attempt.seed >= 0 ? attempt.seed : 'unknown'}</b></span>`
@@ -2291,7 +2658,7 @@ function renderWorkbench() {
     // Filmstrip
     const held = session.attempts.filter(a => !a.existing).length;
     document.getElementById('bimg-wb-strip-label').textContent = held
-        ? `Attempts · ${held} held here, none in the chat yet`
+        ? `Attempts · ${held} held here, ${isCharacterTest() ? 'written nowhere' : 'none in the chat yet'}`
         : 'Attempts';
     document.getElementById('bimg-wb-strip').innerHTML = session.attempts.map((a, i) => `
         <div class="better-img-gen-wb-thumb${i === session.current ? ' on' : ''}" data-i="${i}"
@@ -2316,7 +2683,7 @@ function renderWorkbench() {
     document.getElementById('bimg-wb-stack').innerHTML = draft.stack.length
         ? WB_SECTIONS.map((section) => {
             const rows = wbRowsOf(draft.stack, section.key);
-            const live = rows.filter(r => selectActiveLoras([r], draft.basePrompt).length > 0).length;
+            const live = rows.filter(r => selectActiveLoras([r], prompt).length > 0).length;
             return `
                 <div class="better-img-gen-wb-sect ${section.key}" data-sect="${section.key}">
                     <div class="better-img-gen-wb-sect-head">
@@ -2325,11 +2692,11 @@ function renderWorkbench() {
                             ? `${rows.length} row${rows.length === 1 ? '' : 's'} · ${live} applying`
                             : 'none'}</span>
                     </div>
-                    <p class="better-img-gen-wb-sect-note">${section.note}</p>
+                    <p class="better-img-gen-wb-sect-note">${wbSectionNote(section)}</p>
                     ${rows.length
                         ? rows.map((rule, i) =>
-                            workbenchRow(rule, i, rows.length, draft.basePrompt, changed.has(rule.id))).join('')
-                        : `<div class="better-img-gen-wb-sect-empty">${section.empty}</div>`}
+                            workbenchRow(rule, i, rows.length, prompt, changed.has(rule.id))).join('')
+                        : `<div class="better-img-gen-wb-sect-empty">${wbSectionEmpty(section)}</div>`}
                 </div>`;
         }).join('')
         : '<p class="better-img-gen-field-hint">This stack is empty. Press + Add to put a LoRA in it.</p>';
@@ -2351,10 +2718,14 @@ function renderWorkbench() {
     document.getElementById('bimg-wb-regen').disabled = workbench.busy;
     const acceptable = attempt && !attempt.existing && !workbench.busy;
     const acceptBtn = document.getElementById('bimg-wb-accept');
+    // A test has no message to accept into, and a test image is not something
+    // to keep: its job was to tell you whether the tags are right.
+    acceptBtn.hidden = isCharacterTest();
     acceptBtn.disabled = !acceptable;
     acceptBtn.title = attempt?.existing
         ? 'This is the image already in the chat. Regenerate to make something to accept.'
         : 'Add this attempt to the chat message and close';
+    document.getElementById('bimg-wb-cancel').textContent = isCharacterTest() ? 'Close' : 'Cancel';
 
     refreshWorkbenchState();
 }
@@ -2374,23 +2745,30 @@ function refreshWorkbenchState() {
     const saved = config?.loraRules || [];
     const changed = changedRuleIds(draft.stack, saved);
 
-    // What the stack contributes to the prompt, as it currently reads.
-    const active = selectActiveLoras(draft.stack, draft.basePrompt);
-    const added = pendingLoraTriggers(draft.basePrompt, active);
-    const finalPrompt = applyLoraTriggers(draft.basePrompt, active);
+    // What the stack contributes to the prompt, as it currently reads. In a
+    // test the character block is live too, so it is refreshed from the same
+    // keystroke that refreshes everything downstream of it.
+    if (isCharacterTest()) refreshTestCharacter();
+    const prompt = workbenchPrompt();
+    const active = selectActiveLoras(draft.stack, prompt);
+    const added = pendingLoraTriggers(prompt, active);
+    const finalPrompt = applyLoraTriggers(prompt, active);
     document.getElementById('bimg-wb-derived').innerHTML =
         `<b>Sent to ComfyUI:</b> ${escapeHtml(finalPrompt.replace(/\s+/g, ' ').trim().slice(0, 220))}`
         + `<div class="better-img-gen-field-hint">${added.length
             ? `${added.length} activation tag${added.length === 1 ? '' : 's'} prepended by the active rows.`
             : 'No activation tags to add from the active rows.'
-        } Style prefix and negative prompt come from the config.</div>`;
+        } ${isCharacterTest()
+            ? 'The config’s style prefix is already in the line above; its negative prompt is not shown.'
+            : 'Style prefix and negative prompt come from the config.'}</div>`;
 
-    const summary = stackSummary(draft.stack, draft.basePrompt);
+    const summary = stackSummary(draft.stack, prompt);
     document.getElementById('bimg-wb-summary').innerHTML =
         `<b>${summary.active}</b> of ${summary.total} applying to this prompt · `
         + WB_SECTIONS.map(s => `${wbRowsOf(draft.stack, s.key).length} ${s.name.toLowerCase()}`).join(' · ')
         + (changed.size
-            ? ` · <b>${changed.size}</b> style row${changed.size === 1 ? '' : 's'} differ from the saved config`
+            ? ` · <b>${changed.size}</b> style row${changed.size === 1 ? '' : 's'} differ from `
+              + `${isCharacterTest() ? 'the config draft' : 'the saved config'}`
             : '');
 
     for (const rule of draft.stack) {
@@ -2400,9 +2778,13 @@ function refreshWorkbenchState() {
         row.classList.toggle('changed', changed.has(rule.id));
         row.querySelector('.better-img-gen-wb-readout').textContent = loraStrengthLabel(rule);
 
+        // A character row's badge names where the row came from and never
+        // changes, so it is left exactly as the row was rendered. Rewriting it
+        // here would relabel it 'always' on the first refresh after a render.
+        if (wbOrigin(rule) === 'character') continue;
         const badge = row.querySelector('.better-img-gen-wb-badge');
         const kw = isTriggerRow(rule);
-        const firing = selectActiveLoras([rule], draft.basePrompt).length > 0;
+        const firing = selectActiveLoras([rule], prompt).length > 0;
         badge.textContent = !kw ? 'always' : (firing ? 'firing' : 'triggered');
         badge.classList.toggle('triggered', kw && !firing);
         badge.classList.toggle('firing', kw && firing);
@@ -2411,13 +2793,19 @@ function refreshWorkbenchState() {
     const dirty = document.getElementById('bimg-wb-dirty');
     const differs = stackDiffers(draft.stack, saved);
     dirty.classList.toggle('clean', !differs);
+    // A test is reading the draft the settings modal is holding, so what it
+    // differs from is that draft, and what it writes to is that draft.
+    const where = isCharacterTest()
+        ? `the "${config?.name || 'config'}" draft`
+        : `"${config?.name || 'the config'}"`;
     dirty.textContent = differs
-        ? `● style LoRAs differ from "${config?.name || 'the config'}"`
-        : `Style LoRAs match "${config?.name || 'the config'}"`;
+        ? `● style LoRAs differ from ${where}`
+        : `Style LoRAs match ${where}`;
     // The button names the config recorded on the image, not whatever is
     // active: a stack tuned here belongs where the image came from.
-    document.getElementById('bimg-wb-save-stack').textContent =
-        `Save style LoRAs to "${config?.name || 'config'}"…`;
+    document.getElementById('bimg-wb-save-stack').textContent = isCharacterTest()
+        ? `Apply style LoRAs to ${where}…`
+        : `Save style LoRAs to "${config?.name || 'config'}"…`;
 }
 
 /** Hide the rows whose LoRA does not match what is typed in the filter box. */
@@ -2551,6 +2939,26 @@ function wireWorkbench($el) {
         renderWorkbench();
     });
 
+    // The two fields of the Character block belong to her, not to this
+    // attempt, so they are held apart from the draft until Save.
+    $el.on('input', '#bimg-wb-char-tags', function () {
+        workbench.char.work.tags = this.value;
+        refreshWorkbenchState();
+    });
+    $el.on('input', '#bimg-wb-char-keyword', function () {
+        workbench.char.work.keyword = this.value;
+        // Her row shows the keyword that went into the prompt, so it follows.
+        const row = testCharRow();
+        if (row) row.keyword = this.value;
+        refreshWorkbenchState();
+    });
+    $el.on('click', '#bimg-wb-char-save', workbenchSaveCharacter);
+    $el.on('click', '#bimg-wb-scene-reset', () => {
+        draft().basePrompt = buildCharacterTestScene(workbench.char.name);
+        document.getElementById('bimg-wb-prompt').value = draft().basePrompt;
+        renderWorkbench();
+    });
+
     $el.on('click', '#bimg-wb-regen', workbenchRegenerate);
     $el.on('click', '#bimg-wb-accept', workbenchAccept);
     $el.on('click', '#bimg-wb-save-stack', workbenchSaveStack);
@@ -2574,8 +2982,9 @@ async function workbenchRegenerate() {
         return;
     }
     // The image's own config: its workflow, model and size, not the active
-    // config's, which may be set up for something else entirely.
-    const s = settingsFor(workbench.configId);
+    // config's, which may be set up for something else entirely. For a test,
+    // the draft on screen rather than what was last saved.
+    const s = workbenchSettings();
     if (!s.comfyuiUrl) {
         toastr.error('Please configure the ComfyUI URL in settings first.');
         return;
@@ -2588,7 +2997,7 @@ async function workbenchRegenerate() {
 
     try {
         const seed = nextSeed(draft.seed, draft.locked);
-        const result = await renderPromptToImage(draft.basePrompt, s, {
+        const result = await renderPromptToImage(workbenchPrompt(), s, {
             loraRules: draft.stack,
             configId: workbench.configId,
             seed,
@@ -2598,7 +3007,11 @@ async function workbenchRegenerate() {
         addAttempt(workbench.session, {
             url: result.url,
             blob: result.blob,
-            basePrompt: result.basePrompt,
+            // A test's prompt box holds the scene, so that is what going back
+            // to this attempt should put back in it. What it resolved to is
+            // kept beside it, because that is what the rows fired against.
+            basePrompt: isCharacterTest() ? draft.basePrompt : result.basePrompt,
+            resolved: result.basePrompt,
             prompt: result.prompt,
             seed: result.seed,
             stack: draft.stack.map(r => ({ ...r })),
@@ -2622,7 +3035,8 @@ async function workbenchRegenerate() {
  * SillyTavern's image store.
  */
 async function workbenchAccept() {
-    if (!workbench || workbench.busy) return;
+    // A test has no message behind it to accept into.
+    if (!workbench || workbench.busy || isCharacterTest()) return;
     const attempt = currentAttempt(workbench.session);
     if (!attempt || attempt.existing) return;
 
@@ -2686,13 +3100,16 @@ async function workbenchAccept() {
  */
 function workbenchSaveStack() {
     if (!workbench) return;
-    if (settingsModal) {
-        toastr.warning('Close the settings modal first — it is holding its own copy of this config.');
-        return;
-    }
     // Where the image came from, not what happens to be active.
     const config = workbenchConfig();
     if (!config) return;
+    // A character test was opened from inside that modal and is reading its
+    // draft, so it writes to the draft instead of being refused by it.
+    const toDraft = config === configDraft;
+    if (settingsModal && !toDraft) {
+        toastr.warning('Close the settings modal first — it is holding its own copy of this config.');
+        return;
+    }
 
     const stack = workbench.session.draft.stack;
     // Q28: only the style rows are the config's to be written. The trigger
@@ -2719,8 +3136,11 @@ function workbenchSaveStack() {
             ? `\n\nThe ${triggers} trigger LoRA${triggers === 1 ? '' : 's'} in this stack stay as they are: `
               + 'they are universal, so anything changed on them applies to this image only.'
             : '')
-        + '\n\nThis writes straight to the saved config. Revert in the settings modal will not bring '
-        + 'the old stack back.',
+        + (toDraft
+            ? '\n\nThis goes into the draft the settings modal is holding, not to disk: Save there commits '
+              + 'it and Revert throws it away, as usual.'
+            : '\n\nThis writes straight to the saved config. Revert in the settings modal will not bring '
+              + 'the old stack back.'),
     );
     if (!ok) return;
 
@@ -2728,9 +3148,18 @@ function workbenchSaveStack() {
     // whole. `origin` and `keywords` belong to the stack, not to the config's
     // own shape, and are dropped on the way back in.
     config.loraRules = style.map(({ origin, keywords, ...rule }) => rule);
-    saveSettings();
+    if (toDraft) {
+        // The panel behind this screen is showing the rows as they were, and
+        // the modal does not yet know it has something to save.
+        setPanelHtml('lora', buildLoraPanel(configDraft));
+        updateDraftState();
+    } else {
+        saveSettings();
+    }
     renderWorkbench();
-    toastr.success(`Style LoRAs saved to "${config.name}".`);
+    toastr.success(toDraft
+        ? `Style LoRAs applied to the "${config.name}" draft. Save the modal to keep them.`
+        : `Style LoRAs saved to "${config.name}".`);
 }
 
 // ── The Edit button on an image in the chat ───────────────
@@ -4143,6 +4572,17 @@ function wireCharacterPanelEvents() {
         });
     });
 
+    // Character: Test image. Opens the workbench on her alone, with whatever
+    // is in the tag box rather than only with what has been saved.
+    panel.querySelectorAll('.better-img-gen-char-test').forEach(btn => {
+        btn.addEventListener('click', function () {
+            const card = this.closest('.better-img-gen-char-card');
+            openCharacterTest(cardName(this), {
+                tags: card.querySelector('.better-img-gen-char-tags').value,
+            });
+        });
+    });
+
     // Character: Delete. It takes the LoRA with it, so say so.
     panel.querySelectorAll('.better-img-gen-char-delete').forEach(btn => {
         btn.addEventListener('click', function () {
@@ -5367,9 +5807,15 @@ function buildCharacterCard(name, c, s, baseModel) {
                     </div>` : ''}
                 </div>
                 ${characterLoraBlock(name, c, s, baseModel)}
-                <div style="display:flex;gap:8px;margin-top:10px;">
+                <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
                     <button class="better-img-gen-btn better-img-gen-btn-primary better-img-gen-char-tags-save">Save Tags</button>
                     <button class="better-img-gen-btn better-img-gen-char-tags-generate">🤖 Generate from LLM</button>
+                    <button class="better-img-gen-btn better-img-gen-char-test"
+                            ${hasTags || c.model ? '' : 'disabled'}
+                            title="${hasTags || c.model
+                                ? `Render ${escapeHtml(name)} now, to see what these tags and this LoRA actually do`
+                                : 'Nothing is stored for this character yet, so there is nothing to render'}">
+                        🖼 Test image</button>
                     <button class="better-img-gen-btn better-img-gen-btn-danger better-img-gen-char-delete">Delete</button>
                 </div>
             </div>

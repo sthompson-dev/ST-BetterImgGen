@@ -6,7 +6,7 @@ import {
     createStyleRule, createTriggerLora, normalizeStackRow, normalizeBases,
     PER_CONFIG_KEYS, FIXED_MODES, SETTINGS_VERSION, BASE_MODELS,
     normalizeCharacter, normalizeCharacters, characterLoraApplies, characterIsEmpty,
-    normalizeLoraLabels, withLoraLabel,
+    normalizeLoraLabels, withLoraLabel, createDraftView,
 } from '../settings-model.js';
 
 /** A v1 store as it looks after real use: tuned values, an edited and an extra template. */
@@ -534,4 +534,50 @@ test('nicknames are universal: they survive a round trip and are not per-config'
     for (const config of settings.configs) {
         assert.equal(config.loraLabels, undefined);
     }
+});
+
+// ── A settings view over an unsaved draft ────────────────
+
+test('a draft view reads per-config keys from the draft and the rest from the store', () => {
+    const s = normalizeSettings({ comfyuiUrl: 'http://pc:8188', stylePrefix: 'saved, ' }).settings;
+    const draft = JSON.parse(JSON.stringify(getActiveConfig(s)));
+    draft.stylePrefix = 'edited, ';
+    draft.baseModel = 'pony';
+
+    const view = createDraftView(s, draft);
+    assert.equal(view.stylePrefix, 'edited, ');
+    assert.equal(view.baseModel, 'pony');
+    // Universal keys still come from the store, so a test generation reaches
+    // the same ComfyUI the rest of the extension does.
+    assert.equal(view.comfyuiUrl, 'http://pc:8188');
+    // And the saved config is untouched by reading through the draft.
+    assert.equal(getActiveConfig(s).stylePrefix, 'saved, ');
+});
+
+test('writing a per-config key through a draft view lands in the draft, not the store', () => {
+    const s = normalizeSettings({ stylePrefix: 'saved, ' }).settings;
+    const draft = JSON.parse(JSON.stringify(getActiveConfig(s)));
+    const view = createDraftView(s, draft);
+
+    view.stylePrefix = 'from the test screen, ';
+    view.comfyuiUrl = 'http://pc:8188';
+
+    assert.equal(draft.stylePrefix, 'from the test screen, ');
+    assert.equal(getActiveConfig(s).stylePrefix, 'saved, ');
+    assert.equal(s.comfyuiUrl, 'http://pc:8188');
+});
+
+test('a draft view covers every per-config key', () => {
+    const s = normalizeSettings({}).settings;
+    const draft = JSON.parse(JSON.stringify(getActiveConfig(s)));
+    const view = createDraftView(s, draft);
+    for (const key of PER_CONFIG_KEYS) {
+        assert.ok(key in view, `${key} should be readable through the view`);
+        assert.deepEqual(view[key], draft[key], `${key} should come from the draft`);
+    }
+});
+
+test('with no draft a draft view is just the active config, so callers need no branch', () => {
+    const s = normalizeSettings({ stylePrefix: 'saved, ' }).settings;
+    assert.equal(createDraftView(s, null).stylePrefix, 'saved, ');
 });

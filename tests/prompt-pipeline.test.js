@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
     missingModeInput, buildModeInstruction, buildLlmPrompt,
     resolveCharacterPlaceholders, assemblePositivePrompt, applyLoraGuidance,
+    buildCharacterTestScene, characterSubstitution, resolveCharacterTest,
 } from '../prompt-pipeline.js';
 
 const portraits = { instruction: 'Tags for a portrait of [[CharacterName]]. Write them as [[Name]].', needsCharacter: true };
@@ -253,4 +254,72 @@ test('a whitespace-only list counts as empty', () => {
 
 test('a mode that is nothing but the placeholder empties out cleanly', () => {
     assert.equal(applyLoraGuidance('[[loras]]', ''), '');
+});
+
+// ── The character test screen ────────────────────────────
+
+const elena = {
+    tags: '1girl, silver hair, braid',
+    keyword: 'el3na',
+    model: 'chars/elena.safetensors',
+    on: true,
+    bases: ['illustrious'],
+    sm: 0.85, sc: 0.85, linked: true,
+};
+
+test('the default test scene puts the character where the tags go', () => {
+    assert.equal(
+        buildCharacterTestScene('Elena'),
+        '[[Elena]], solo, looking at viewer, upper body, simple background',
+    );
+});
+
+test('characterSubstitution reports what the name becomes, keyword first', () => {
+    const out = characterSubstitution('Elena', elena, 'tags', 'illustrious');
+    assert.equal(out.text, 'el3na, 1girl, silver hair, braid');
+    assert.equal(out.stored, true);
+    assert.deepEqual(out.fired.map(c => c.name), ['Elena']);
+});
+
+test('a LoRA on another base loses its keyword and does not fire', () => {
+    const out = characterSubstitution('Elena', elena, 'tags', 'pony');
+    assert.equal(out.text, '1girl, silver hair, braid');
+    assert.equal(out.fired.length, 0);
+});
+
+test('a character with nothing stored reports the bare name', () => {
+    const out = characterSubstitution('Elena', { tags: '', keyword: '', model: '' }, 'tags', 'illustrious');
+    assert.equal(out.text, 'Elena');
+    assert.equal(out.stored, false);
+});
+
+test('the test resolves its scene through the same passes a generation uses', () => {
+    const out = resolveCharacterTest(
+        buildCharacterTestScene('Elena'), 'Elena', elena,
+        { dialect: 'tags', baseModel: 'illustrious', stylePrefix: 'masterpiece, ' });
+    assert.equal(
+        out.prompt,
+        'masterpiece, el3na, 1girl, silver hair, braid, solo, looking at viewer, upper body, simple background',
+    );
+    assert.equal(out.substitution, 'el3na, 1girl, silver hair, braid');
+    assert.deepEqual(out.fired.map(c => c.name), ['Elena']);
+    assert.deepEqual(out.unmatched, []);
+});
+
+test('a scene the user has rewritten is resolved as written, placeholder or not', () => {
+    const out = resolveCharacterTest('[[Elena]] in armour, [[Marathe]] behind her', 'Elena', elena,
+        { dialect: 'tags', baseModel: 'illustrious' });
+    assert.equal(out.prompt, 'el3na, 1girl, silver hair, braid in armour, Marathe behind her');
+    // Only the character under test is in the store, so anyone else she is
+    // put next to comes through as a bare name and is reported.
+    assert.deepEqual(out.unmatched, ['Marathe']);
+    assert.equal(resolveCharacterTest('a lighthouse at dawn', 'Elena', elena, {}).prompt, 'a lighthouse at dawn');
+});
+
+test('a prose config substitutes nothing and fires nothing', () => {
+    const out = resolveCharacterTest(buildCharacterTestScene('Elena'), 'Elena', elena,
+        { dialect: 'prose', baseModel: 'illustrious' });
+    assert.match(out.prompt, /^Elena, solo/);
+    assert.equal(out.substitution, 'Elena');
+    assert.equal(out.fired.length, 0);
 });

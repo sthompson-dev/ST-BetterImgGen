@@ -161,6 +161,53 @@ export function resolveCharacterPlaceholders(text, characters, dialect, baseMode
     return { text: resolved, unmatched, fired };
 }
 
+/**
+ * The scene a character test starts from.
+ *
+ * Deliberately plain: a test is of the character, so everything around her is
+ * there only to give the model a composition to put her in. A busy scene would
+ * make it hard to tell a bad LoRA from a bad prompt. It is the user's to edit
+ * for the sitting, and is not stored.
+ */
+export function buildCharacterTestScene(name) {
+    return `[[${name}]], solo, looking at viewer, upper body, simple background`;
+}
+
+/**
+ * What one character's `[[Name]]` turns into, on its own.
+ *
+ * Asked by resolving a prompt that is nothing but the placeholder, rather than
+ * by reimplementing the rule: the test screen's whole claim is that it shows
+ * what a real generation does, and a second copy of the rule is a second
+ * chance to be wrong about it.
+ *
+ * @returns {{ text: string, stored: boolean, fired: object[] }} `stored` is
+ *   false when nothing was found to put in the name's place, which is the case
+ *   the generation warns about.
+ */
+export function characterSubstitution(name, record, dialect, baseModel) {
+    const { text, unmatched, fired } = resolveCharacterPlaceholders(
+        `[[${name}]]`, { [name]: record }, dialect, baseModel);
+    return { text, stored: unmatched.length === 0, fired };
+}
+
+/**
+ * Everything the character test screen needs from one pass over its scene.
+ *
+ * The same passes 2 and 3 a generation runs, over a scene the user wrote
+ * instead of over the LLM's output, and against a store holding one character.
+ * `substitution` is that character's own replacement text, for the screen to
+ * show beside the tag box.
+ */
+export function resolveCharacterTest(scene, name, record, { dialect = 'tags', baseModel = '', stylePrefix = '' } = {}) {
+    const characters = { [name]: record };
+    const { prompt, unmatched, fired } = assemblePositivePrompt(scene, {
+        characters, dialect, stylePrefix, baseModel,
+    });
+    const { text: substitution, stored } = characterSubstitution(name, record, dialect, baseModel);
+    return { prompt, substitution, stored, unmatched, fired };
+}
+
 /** Passes 2 and 3: the positive prompt, before LoRA rules and the workflow. */
 export function assemblePositivePrompt(llmOutput, { characters, dialect, stylePrefix, baseModel }) {
     const { text, unmatched, fired } = resolveCharacterPlaceholders(llmOutput, characters, dialect, baseModel);

@@ -780,3 +780,38 @@ export function createSettingsView(settings, configId = null) {
     byConfig.set(key, view);
     return view;
 }
+
+/**
+ * A settings view whose per-config keys come from a draft rather than from a
+ * stored config.
+ *
+ * The settings modal edits a draft, and a generation launched from inside that
+ * modal — the character test screen — has to run through what is on screen,
+ * not through what was last saved. Otherwise a test is a test of the wrong
+ * config: the base model you just changed, the style prefix you just typed and
+ * the LoRA rows you just added are all invisible to it.
+ *
+ * Not cached, unlike `createSettingsView`: a draft is replaced wholesale on
+ * every revert and config switch, so a view held against an old one would go
+ * on reading a config the user has left behind. Writes to a per-config key go
+ * into the draft, which is where the modal expects to find them.
+ */
+export function createDraftView(settings, draft) {
+    if (!draft) return createSettingsView(settings, null);
+    return new Proxy(settings, {
+        get(target, k, receiver) {
+            if (isPerConfigKey(k)) return draft[k];
+            return Reflect.get(target, k, receiver);
+        },
+        set(target, k, value, receiver) {
+            if (isPerConfigKey(k)) {
+                draft[k] = value;
+                return true;
+            }
+            return Reflect.set(target, k, value, receiver);
+        },
+        has(target, k) {
+            return isPerConfigKey(k) || Reflect.has(target, k);
+        },
+    });
+}
