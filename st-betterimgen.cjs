@@ -1,5 +1,5 @@
 // ============================================================
-// ST-BetterImgGen v1.1.0 — Server Plugin for SillyTavern
+// ST-BetterImgGen v1.2.0 — Server Plugin for SillyTavern
 //
 // This is a SillyTavern server plugin that proxies ComfyUI API
 // calls from the browser through the ST server to bypass CORS
@@ -48,7 +48,7 @@ const PLUGIN_INFO = {
  * @returns {Promise<{status: number, body: object}>}
  */
 async function handleProxyRequest(parsedBody) {
-    const { endpoint, method, query, body: reqBody, binary } = parsedBody;
+    const { endpoint, method, query, body: reqBody, binary, raw } = parsedBody;
 
     if (!endpoint) {
         return { status: 400, body: { ok: false, error: 'Missing "endpoint" in request body.' } };
@@ -79,6 +79,21 @@ async function handleProxyRequest(parsedBody) {
 
     const response = await fetch(targetUrl.toString(), fetchOptions);
 
+    // Raw passthrough: the bytes come back as bytes, with the upstream content
+    // type, so the browser can load the URL directly in an <img>. That is what
+    // LoRA thumbnails use — it keeps base64 out of the page, lets the browser
+    // cache and lazy-load each one, and means a missing preview is an ordinary
+    // 404 the page can ignore rather than an error to unpack.
+    if (raw) {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        return {
+            isRaw: true,
+            status: response.ok ? 200 : (response.status === 404 ? 404 : 502),
+            raw: response.ok ? buffer : null,
+            contentType: response.headers.get('content-type') || 'application/octet-stream',
+        };
+    }
+
     if (binary) {
         const arrayBuffer = await response.arrayBuffer();
         const base64 = Buffer.from(arrayBuffer).toString('base64');
@@ -105,6 +120,25 @@ async function handleProxyRequest(parsedBody) {
         status: 200,
         body: { ok: response.ok, status: response.status, data },
     };
+}
+
+/**
+ * Send a handleProxyRequest result on an Express response.
+ *
+ * A raw result is the bytes themselves; a raw request the server refused has
+ * no body at all, which is the case the browser sees as a plain image 404.
+ */
+function sendProxyResult(res, result) {
+    if (result.isRaw) {
+        if (!result.raw) return res.status(result.status).end();
+        res.setHeader('Content-Type', result.contentType);
+        // Short, private cache: long enough that scrolling a list of LoRAs
+        // does not refetch every thumbnail, short enough that replacing a
+        // preview file on disk shows up without a hard reload.
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        return res.status(200).end(result.raw);
+    }
+    return res.status(result.status).json(result.body);
 }
 
 // ============================================================
@@ -139,6 +173,15 @@ function startStandaloneProxy() {
                 try {
                     const parsed = JSON.parse(body);
                     const result = await handleProxyRequest(parsed);
+                    if (result.isRaw) {
+                        if (!result.raw) { res.writeHead(result.status); res.end(); return; }
+                        res.writeHead(200, {
+                            'Content-Type': result.contentType,
+                            'Cache-Control': 'private, max-age=300',
+                        });
+                        res.end(result.raw);
+                        return;
+                    }
                     res.writeHead(result.status, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify(result.body));
                 } catch (err) {
@@ -202,12 +245,12 @@ function init(router) {
                         if (req.method === 'GET' && req.query.payload) {
                             const parsedBody = JSON.parse(req.query.payload);
                             const result = await handleProxyRequest(parsedBody);
-                            return res.status(result.status).json(result.body);
+                            return sendProxyResult(res, result);
                         }
                         // For POST requests (normal flow)
                         if (req.method === 'POST') {
                             const result = await handleProxyRequest(parsed);
-                            return res.status(result.status).json(result.body);
+                            return sendProxyResult(res, result);
                         }
                         res.status(405).json({ ok: false, error: 'Method not allowed' });
                     } catch (err) {
@@ -241,7 +284,7 @@ function init(router) {
                 }
                 const parsed = JSON.parse(payloadJson);
                 const result = await handleProxyRequest(parsed);
-                return res.status(result.status).json(result.body);
+                return sendProxyResult(res, result);
             } catch (err) {
                 console.error('[BetterImgGen:ProxyGET] Error:', err);
                 res.status(500).json({ ok: false, error: err.message || 'Proxy error' });
@@ -254,7 +297,7 @@ function init(router) {
             try {
                 const parsed = req.body;
                 const result = await handleProxyRequest(parsed);
-                return res.status(result.status).json(result.body);
+                return sendProxyResult(res, result);
             } catch (err) {
                 console.error('[BetterImgGen:ProxyPOST] Error forwarding request:', err);
                 res.status(500).json({
@@ -272,7 +315,13 @@ function init(router) {
             res.json({
                 ok: true,
                 name: 'ST-BetterImgGen',
-                version: '1.1.0',
+                version: '1.2.0',
+                // Capability flags, so the extension can tell what this
+                // plugin can do rather than comparing version strings. `raw`
+                // means a payload with `raw: true` comes back as bytes with
+                // the upstream content type, which is what makes a LoRA
+                // thumbnail loadable straight from an <img src>.
+                raw: true,
                 proxyPort: proxyPort,
                 proxyReady: proxyPort > 0,
             });

@@ -6,6 +6,7 @@ import {
     createStyleRule, createTriggerLora, normalizeStackRow, normalizeBases,
     PER_CONFIG_KEYS, FIXED_MODES, SETTINGS_VERSION, BASE_MODELS,
     normalizeCharacter, normalizeCharacters, characterLoraApplies, characterIsEmpty,
+    normalizeLoraLabels, withLoraLabel,
 } from '../settings-model.js';
 
 /** A v1 store as it looks after real use: tuned values, an edited and an extra template. */
@@ -489,4 +490,48 @@ test('a character row keeps its character through normalizeStackRow', () => {
     assert.equal(row.keyword, 'c3');
     // A style row grows neither field.
     assert.equal('char' in normalizeStackRow({ model: 'c.safetensors', origin: 'style' }), false);
+});
+
+// ── LoRA nicknames ────────────────────────────────────────
+
+test('nicknames survive a normalise, trimmed on both sides', () => {
+    const labels = normalizeLoraLabels({ '  style/mjV6.safetensors ': '  Midjourney look  ' });
+    assert.deepEqual(labels, { 'style/mjV6.safetensors': 'Midjourney look' });
+});
+
+test('a blank nickname is dropped rather than stored empty', () => {
+    assert.deepEqual(normalizeLoraLabels({ 'a.safetensors': '   ', 'b.safetensors': 'Tarot' }),
+        { 'b.safetensors': 'Tarot' });
+    assert.deepEqual(normalizeLoraLabels({ '': 'orphan' }), {});
+    assert.deepEqual(normalizeLoraLabels(null), {});
+    assert.deepEqual(normalizeLoraLabels({ 'a.safetensors': 42 }), {});
+});
+
+test('withLoraLabel sets, replaces and clears one entry without touching the rest', () => {
+    const before = { 'a.safetensors': 'Alpha', 'b.safetensors': 'Beta' };
+    assert.deepEqual(withLoraLabel(before, 'a.safetensors', 'Alfa'),
+        { 'a.safetensors': 'Alfa', 'b.safetensors': 'Beta' });
+    assert.deepEqual(withLoraLabel(before, 'a.safetensors', '  '),
+        { 'b.safetensors': 'Beta' });
+    assert.deepEqual(withLoraLabel(before, 'c.safetensors', 'Gamma'),
+        { 'a.safetensors': 'Alpha', 'b.safetensors': 'Beta', 'c.safetensors': 'Gamma' });
+    // The input is left as it was: the caller assigns the result.
+    assert.deepEqual(before, { 'a.safetensors': 'Alpha', 'b.safetensors': 'Beta' });
+});
+
+test('a store that predates nicknames gets an empty map, not undefined', () => {
+    const { settings } = normalizeSettings(v1Fixture());
+    assert.deepEqual(settings.loraLabels, {});
+});
+
+test('nicknames are universal: they survive a round trip and are not per-config', () => {
+    const { settings } = normalizeSettings({
+        _version: 3,
+        loraLabels: { 'style/mjV6.safetensors': 'Midjourney look' },
+        configs: [createConfig({ name: 'A' }), createConfig({ name: 'B' })],
+    });
+    assert.equal(settings.loraLabels['style/mjV6.safetensors'], 'Midjourney look');
+    for (const config of settings.configs) {
+        assert.equal(config.loraLabels, undefined);
+    }
 });

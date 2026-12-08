@@ -9,7 +9,7 @@ import { saveSettingsDebounced, generateQuietPrompt, getRequestHeaders } from '.
 import {
     normalizeSettings, createSettingsView, getActiveConfig, makeId,
     createStyleRule, createTriggerLora, splitLoraList,
-    normalizeCharacter, characterLoraApplies,
+    normalizeCharacter, characterLoraApplies, withLoraLabel,
     LORA_STRENGTH_MIN, LORA_STRENGTH_MAX, BASE_MODELS,
 } from './settings-model.js';
 import {
@@ -21,6 +21,7 @@ import { missingModeInput, buildModeInstruction, buildLlmPrompt, assemblePositiv
 import {
     selectActiveLoras, applyLoraTriggers, applyLoraStack, describeLoraStack, composeStack,
     pendingLoraTriggers, loraStrength, loraClipStrength, loraDisplayName, markLikelyTriggers,
+    loraLabel, loraMatchesText,
     isTriggerRow, eligibleTriggerLoras, deadTriggerLoras, characterStackRows,
     buildLoraGuidance, loraGuidanceLines, guidedTriggerLoras, unnameableTriggerLoras,
 } from './lora-stack.js';
@@ -657,6 +658,226 @@ async function fetchLoraMetadata(comfyUrl, filename) {
     };
 }
 
+// ── LoRA nicknames and thumbnails ────────────────────────
+//
+// Filenames are a poor way to tell LoRAs apart and their metadata is no
+// better: across a sample of real files `modelspec.title` and `ss_output_name`
+// are usually the trainer's output folder, so they read as "lora" or "sdxl"
+// rather than as anything a person would say. So the name is the user's to
+// give, stored against the filename in `loraLabels`, and the picture comes
+// from ComfyUI.
+//
+// ComfyUI serves a preview for any model file from two core routes:
+//
+//   GET /experiment/models/loras
+//       → [{ name: "style/mjV6.safetensors", pathIndex: 0 }, …]
+//   GET /experiment/models/preview/loras/<pathIndex>/<name>
+//       → image/webp, or 404 when the file has no preview
+//
+// It builds that image from a companion file sitting beside the LoRA with the
+// same stem (`mjV6.png`, `mjV6.preview.png`, any image type), or from cover
+// images embedded in the safetensors. Both routes are plain ComfyUI — no
+// custom node, no CivitAI, nothing to install.
+
+/** What the user calls this LoRA file, falling back to the stemmed filename. */
+function loraName(model) {
+    return loraLabel(model, getStoredSettings().loraLabels);
+}
+
+/**
+ * Store or clear one nickname.
+ *
+ * Nicknames are universal, like trigger LoRAs, so they are written straight
+ * through rather than held in the modal's draft: the name belongs to the file,
+ * and cancelling out of a config should not take it back.
+ */
+function saveLoraLabel(model, nick) {
+    const s = getStoredSettings();
+    s.loraLabels = withLoraLabel(s.loraLabels, model, nick);
+    persistSettings();
+}
+
+/**
+ * Preview state for this session only.
+ *
+ * `loraFolderIndex` maps a filename to the index of the models folder it was
+ * found in, which the preview route needs for setups with several LoRA
+ * folders. `null` means not looked up yet; an empty map means the server
+ * answered but knows nothing, and 0 is then the sane guess.
+ *
+ * None of this is persisted: it is the server's answer, not the user's
+ * settings, and a stale folder index would point thumbnails at the wrong file.
+ */
+let loraFolderIndex = null;
+/** 'raw' (bytes from the proxy), 'data' (base64 fallback), 'off' (no previews). */
+let loraPreviewMode = null;
+/** The in-flight probe, so concurrent panels ask the server once between them. */
+let loraPreviewProbe = null;
+/** Base64 previews already fetched, in 'data' mode only. filename → data URI or ''. */
+const loraPreviewCache = new Map();
+
+/** Normalised for lookups and URLs: ComfyUI reports Windows paths with "\". */
+function loraPathKey(model) {
+    return String(model || '').replace(/\\/g, '/');
+}
+
+/**
+ * Does the server plugin hand back raw bytes?
+ *
+ * Asked once, from the plugin's own status endpoint, because the alternative —
+ * loading an image and seeing whether it decodes — cannot tell an old plugin
+ * returning JSON from a LoRA that simply has no preview.
+ */
+async function proxySupportsRaw() {
+    try {
+        const response = await fetch(`${PROXY_BASE}/status`, { method: 'GET' });
+        const status = await response.json();
+        return status?.raw === true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Work out, once per session, whether thumbnails are available at all and how
+ * to fetch them. A ComfyUI too old for /experiment/models has no preview route
+ * either, so the one call settles both questions.
+ */
+function ensureLoraPreviews() {
+    if (loraPreviewMode !== null) return Promise.resolve(loraPreviewMode);
+    loraPreviewProbe = loraPreviewProbe || probeLoraPreviews();
+    return loraPreviewProbe;
+}
+
+async function probeLoraPreviews() {
+    // The answer is only written to loraPreviewMode once it is known: a panel
+    // that hydrates while this is in flight waits on the same promise rather
+    // than reading a half-finished 'off'.
+    const comfyUrl = getStoredSettings().comfyuiUrl;
+    if (!comfyUrl) return (loraPreviewMode = 'off');
+
+    try {
+        const list = await proxyFetch(comfyUrl, '/experiment/models/loras');
+        if (!Array.isArray(list)) throw new Error('unexpected shape');
+        loraFolderIndex = new Map();
+        for (const entry of list) {
+            if (entry && typeof entry.name === 'string') {
+                loraFolderIndex.set(loraPathKey(entry.name), Number(entry.pathIndex) || 0);
+            }
+        }
+    } catch (err) {
+        console.log('[BetterImgGen] No LoRA previews: ComfyUI did not answer '
+            + '/experiment/models/loras —', err.message);
+        return (loraPreviewMode = 'off');
+    }
+
+    loraPreviewMode = await proxySupportsRaw() ? 'raw' : 'data';
+    if (loraPreviewMode === 'data') {
+        console.log('[BetterImgGen] LoRA thumbnails are using the base64 fallback. '
+            + 'Update the server plugin to v1.2.0 for faster, browser-cached previews.');
+    }
+    return loraPreviewMode;
+}
+
+/** The ComfyUI path that serves this LoRA's preview image. */
+function loraPreviewEndpoint(model) {
+    const name = loraPathKey(model);
+    const index = loraFolderIndex?.get(name) ?? 0;
+    const encoded = name.split('/').map(encodeURIComponent).join('/');
+    return `/experiment/models/preview/loras/${index}/${encoded}`;
+}
+
+/** A URL an <img> can load directly, in 'raw' mode. */
+function loraPreviewUrl(model) {
+    const payload = JSON.stringify({
+        comfyuiUrl: getStoredSettings().comfyuiUrl,
+        endpoint: loraPreviewEndpoint(model),
+        method: 'GET',
+        raw: true,
+    });
+    return `${PROXY_BASE}/proxy?payload=${encodeURIComponent(payload)}`;
+}
+
+/**
+ * The same image as a data URI, for an older server plugin.
+ *
+ * The media type is not guessed: ComfyUI re-encodes every preview to WebP
+ * before sending it, whatever the file on disk was.
+ */
+async function loraPreviewDataUri(model) {
+    const key = loraPathKey(model);
+    if (loraPreviewCache.has(key)) return loraPreviewCache.get(key);
+    let uri = '';
+    try {
+        const base64 = await proxyFetch(getStoredSettings().comfyuiUrl, loraPreviewEndpoint(model), { binary: true });
+        if (typeof base64 === 'string' && base64) uri = `data:image/webp;base64,${base64}`;
+    } catch {
+        // No preview for this one. Cached as empty so it is asked for once.
+    }
+    loraPreviewCache.set(key, uri);
+    return uri;
+}
+
+/** The placeholder a thumbnail starts as, before anything is known about it. */
+function loraThumbHtml(model, extraClass = '') {
+    const cls = `better-img-gen-lora-thumb empty${extraClass ? ` ${extraClass}` : ''}`;
+    return `<span class="${cls}" data-lora-thumb="${escapeHtml(model || '')}" aria-hidden="true"></span>`;
+}
+
+/**
+ * Fill in every thumbnail placeholder under `root` that has not been done yet.
+ *
+ * Called after a panel is drawn rather than from the markup, so a card can be
+ * rebuilt without worrying about images: a placeholder that never resolves
+ * just stays a placeholder, which is the honest state for most libraries.
+ */
+async function hydrateLoraThumbs(root) {
+    const scope = root || document;
+    const slots = [...scope.querySelectorAll('[data-lora-thumb]')]
+        .filter(el => !el.dataset.thumbState);
+    if (slots.length === 0) return;
+    for (const el of slots) el.dataset.thumbState = 'pending';
+
+    const mode = await ensureLoraPreviews();
+    const fallback = [];
+    for (const el of slots) {
+        const model = el.dataset.loraThumb;
+        if (!model || mode === 'off' || !el.isConnected) {
+            el.dataset.thumbState = 'none';
+            continue;
+        }
+        const img = document.createElement('img');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.addEventListener('load', () => {
+            el.classList.remove('empty');
+            el.dataset.thumbState = 'shown';
+        });
+        img.addEventListener('error', () => {
+            img.remove();
+            el.dataset.thumbState = 'none';
+        });
+        el.appendChild(img);
+        if (mode === 'raw') img.src = loraPreviewUrl(model);
+        else fallback.push([el, img, model]);
+    }
+
+    // The base64 fallback cannot lean on the browser's own lazy loading, so a
+    // picker listing eighty LoRAs is fetched a few at a time: all at once
+    // would swamp the proxy, one after another would crawl.
+    while (fallback.length > 0) {
+        await Promise.all(fallback.splice(0, 6).map(async ([el, img, model]) => {
+            const uri = await loraPreviewDataUri(model);
+            if (uri) {
+                img.src = uri;
+            } else {
+                img.remove();
+                el.dataset.thumbState = 'none';
+            }
+        }));
+    }
+}
+
 function isCacheValid(settings) {
     if (!settings.cacheTimestamp) return false;
     return (Date.now() - settings.cacheTimestamp) < CACHE_MAX_AGE_MS;
@@ -672,6 +893,11 @@ async function testConnection(comfyUrl) {
         s.cachedSchedulers = extractSchedulers(info);
         s.cachedLoRAs = extractLoRAs(info);
         s.cacheTimestamp = Date.now();
+        // Possibly a different server, so what is known about previews is not.
+        loraFolderIndex = null;
+        loraPreviewMode = null;
+        loraPreviewProbe = null;
+        loraPreviewCache.clear();
         persistSettings();
         return { success: true, data: s };
     } catch (err) {
@@ -1967,8 +2193,10 @@ function workbenchRow(rule, i, len, prompt, changed) {
                 <label class="better-img-gen-wb-stop">
                     <input type="checkbox" data-wb-field="on"${rule.on ? ' checked' : ''}>
                 </label>
-                <span class="better-img-gen-wb-row-name" title="${escapeHtml(rule.model)}">
-                    ${escapeHtml(character && rule.char ? rule.char : loraDisplayName(rule.model))}
+                ${loraThumbHtml(rule.model, 'better-img-gen-wb-thumb')}
+                <span class="better-img-gen-wb-row-name" title="${escapeHtml(rule.model)}"
+                      ${character && rule.char ? '' : `data-model="${escapeHtml(rule.model || '')}"`}>
+                    ${escapeHtml(character && rule.char ? rule.char : loraName(rule.model))}
                 </span>
                 ${badge}
                 <span class="better-img-gen-wb-stop">
@@ -1986,7 +2214,7 @@ function workbenchRow(rule, i, len, prompt, changed) {
                 ${character ? `
                 <div class="better-img-gen-field">
                     <label>LoRA file</label>
-                    <div class="better-img-gen-wb-readonly">${escapeHtml(loraDisplayName(rule.model))}</div>
+                    <div class="better-img-gen-wb-readonly">${escapeHtml(loraName(rule.model))}</div>
                 </div>
                 <div class="better-img-gen-field">
                     <label>Keyword</label>
@@ -2108,6 +2336,7 @@ function renderWorkbench() {
     open.forEach(id => {
         document.querySelector(`.better-img-gen-wb-row[data-id="${id}"]`)?.classList.add('open');
     });
+    hydrateLoraThumbs(document.getElementById('bimg-wb-stack'));
     applyWorkbenchFilter();
 
     // Notice for an image we have no record for
@@ -2199,7 +2428,7 @@ function applyWorkbenchFilter() {
     for (const rule of stack) {
         const row = document.querySelector(`.better-img-gen-wb-row[data-id="${rule.id}"]`);
         if (!row) continue;
-        const hit = !filter || loraDisplayName(rule.model).toLowerCase().includes(filter);
+        const hit = !filter || loraMatchesText(rule.model, getStoredSettings().loraLabels, filter);
         row.hidden = !hit;
         if (hit) shown++;
     }
@@ -3030,7 +3259,11 @@ function openSettingsModal() {
 
 function setPanelHtml(panel, html) {
     const el = document.getElementById(`better-img-gen-panel-${panel}`);
-    if (el) el.innerHTML = html;
+    if (!el) return;
+    el.innerHTML = html;
+    // Every panel that lists LoRAs goes through here, so this is the one place
+    // thumbnails have to be filled in after a redraw.
+    hydrateLoraThumbs(el);
 }
 
 function renderConfigBar() {
@@ -3133,6 +3366,10 @@ function wireSettingsModal($modal) {
         if ($(e.target).closest('input, button, select, textarea, label').length) return;
         $(this).closest('.better-img-gen-card').toggleClass('expanded');
     });
+
+    // The nickname box belongs to the file, not to the panel it was opened
+    // from, so one handler serves the style cards and the trigger cards alike.
+    $modal.on('input', '[data-lora-nick]', onLoraNickname);
 
     wireConfigBar($modal);
     wireGenerationPanel($modal);
@@ -3456,7 +3693,7 @@ function wireLoraPanel($modal) {
         const q = String(text || '').trim().toLowerCase();
         $modal.find('#better-img-gen-lora-list .better-img-gen-lora-card').each((_, el) => {
             const rule = configDraft.loraRules.find(r => r.id === el.dataset.loraId);
-            const haystack = `${rule?.model || ''} ${rule?.triggers || ''}`.toLowerCase();
+            const haystack = `${loraName(rule?.model)} ${rule?.model || ''} ${rule?.triggers || ''}`.toLowerCase();
             el.hidden = q !== '' && !haystack.includes(q);
         });
     };
@@ -3464,7 +3701,7 @@ function wireLoraPanel($modal) {
     /** Keep the collapsed header honest without rebuilding the card. */
     const refreshHeader = ($card, rule) => {
         $card.toggleClass('off', !rule.on);
-        $card.find('.better-img-gen-lora-name').text(loraDisplayName(rule.model));
+        $card.find('.better-img-gen-lora-name').text(loraName(rule.model));
         $card.find('.better-img-gen-lora-readout').text(loraStrengthLabel(rule));
         $('#better-img-gen-lora-summary').text(loraSummaryText(configDraft.loraRules));
     };
@@ -3491,7 +3728,7 @@ function wireLoraPanel($modal) {
     $modal.on('click', '.better-img-gen-lora-remove', function () {
         const rule = ruleOf(this);
         if (!rule) return;
-        if (rule.model && !confirm(`Remove ${loraDisplayName(rule.model)} from the stack?`)) return;
+        if (rule.model && !confirm(`Remove ${loraName(rule.model)} from the stack?`)) return;
         configDraft.loraRules.splice(indexOf(this), 1);
         redraw();
     });
@@ -3514,7 +3751,7 @@ function wireLoraPanel($modal) {
         redraw(rule.id);
     });
 
-    $modal.on('input change', '[data-lora-field]', function () {
+    $modal.on('input change', '[data-lora-field]', function (ev) {
         const rule = ruleOf(this);
         if (!rule) return;
         const field = this.dataset.loraField;
@@ -3544,9 +3781,13 @@ function wireLoraPanel($modal) {
         }
 
         if (field === 'linked') $card.find('.better-img-gen-lora-clip').prop('hidden', this.checked);
-        // Changing the file invalidates the activation tags read from the old one.
+        // A different file means a different thumbnail, a different nickname
+        // and different activation tags, so the card is rebuilt rather than
+        // patched. The select fires input then change; one redraw is enough.
         if (field === 'model') {
-            $card.find('.better-img-gen-lora-pick').prop('disabled', !rule.model);
+            if (ev.type !== 'change') return;
+            redraw(rule.id);
+            return;
         }
         refreshHeader($card, rule);
         updateDraftState();
@@ -3584,8 +3825,8 @@ function wireTriggerPanel($modal) {
         const q = String(text || '').trim().toLowerCase();
         $modal.find('#better-img-gen-trigger-list .better-img-gen-trigger-card').each((_, el) => {
             const row = rows().find(r => r.id === el.dataset.triggerId);
-            const haystack = `${row?.model || ''} ${row?.keywords || ''} ${row?.triggers || ''} ${row?.useWhen || ''}`
-                .toLowerCase();
+            const haystack = (`${loraName(row?.model)} ${row?.model || ''} ${row?.keywords || ''} `
+                + `${row?.triggers || ''} ${row?.useWhen || ''}`).toLowerCase();
             el.hidden = q !== '' && !haystack.includes(q);
         });
     };
@@ -3593,7 +3834,7 @@ function wireTriggerPanel($modal) {
     /** The collapsed header and the live hints, patched without a redraw. */
     const refreshRow = ($card, row) => {
         $card.toggleClass('off', !row.on);
-        $card.find('.better-img-gen-lora-name').text(loraDisplayName(row.model));
+        $card.find('.better-img-gen-lora-name').text(loraName(row.model));
         $card.find('.better-img-gen-lora-readout').text(loraStrengthLabel(row));
         $card.find('.better-img-gen-base-summary').text(`for ${triggerBaseSummary(row)}`);
         $card.find('.better-img-gen-lora-guide-badge').remove();
@@ -3636,7 +3877,7 @@ function wireTriggerPanel($modal) {
         const row = rowOf(this);
         if (!row) return;
         // Universal: it goes from every config at once, so say so.
-        if (row.model && !confirm(`Remove ${loraDisplayName(row.model)} from the trigger LoRAs of every config?`)) return;
+        if (row.model && !confirm(`Remove ${loraName(row.model)} from the trigger LoRAs of every config?`)) return;
         rows().splice(indexOf(this), 1);
         persistSettings();
         redraw();
@@ -3674,7 +3915,7 @@ function wireTriggerPanel($modal) {
         redraw(row.id);
     });
 
-    $modal.on('input change', '[data-trigger-field]', function () {
+    $modal.on('input change', '[data-trigger-field]', function (ev) {
         const row = rowOf(this);
         if (!row) return;
         const field = this.dataset.triggerField;
@@ -3710,8 +3951,13 @@ function wireTriggerPanel($modal) {
         }
 
         if (field === 'linked') $card.find('.better-img-gen-lora-clip').prop('hidden', this.checked);
+        // As in the style panel: a different file is a different thumbnail and
+        // a different nickname, so the card is rebuilt rather than patched.
         if (field === 'model') {
-            $card.find('.better-img-gen-trigger-pick').prop('disabled', !row.model);
+            if (ev.type !== 'change') return;
+            persistSettings();
+            redraw(row.id);
+            return;
         }
         refreshRow($card, row);
     });
@@ -3829,6 +4075,7 @@ function refreshCharactersPanel() {
     const open = [...panel.querySelectorAll('.better-img-gen-card.expanded')]
         .map(el => el.dataset.charName).filter(Boolean);
     panel.innerHTML = buildCharactersPanel();
+    hydrateLoraThumbs(panel);
     for (const name of open) {
         panel.querySelector(`.better-img-gen-card[data-char-name="${CSS.escape(name)}"]`)
             ?.classList.add('expanded');
@@ -3956,6 +4203,12 @@ function wireCharacterPanelEvents() {
         const event = (el.type === 'checkbox' || el.tagName === 'SELECT') ? 'change' : 'input';
         el.addEventListener(event, onCharacterField);
     });
+
+    // The nickname is not a character field: it belongs to the LoRA file, and
+    // is saved to the universal nickname map rather than to this character.
+    panel.querySelectorAll('[data-lora-nick]').forEach(el => {
+        el.addEventListener('input', onLoraNickname);
+    });
 }
 
 /**
@@ -4053,6 +4306,106 @@ function panelHeader(icon, title, regime) {
             ? 'Belongs to this config. Generation uses the saved values until you press Save.'
             : 'Shared by every config. Kept the moment you change it; Revert does not touch it.'}</div>
     `;
+}
+
+/**
+ * A LoRA's thumbnail and name, for a card header or a stack row.
+ *
+ * The filename only repeats itself under the nickname when the two differ, so
+ * a LoRA nobody has named reads exactly as it did before nicknames existed.
+ */
+function loraTitleHtml(model) {
+    const name = loraName(model);
+    const file = loraDisplayName(model);
+    return `${loraThumbHtml(model)}
+        <span class="better-img-gen-lora-titles" data-lora-title="${escapeHtml(model || '')}">
+            <span class="better-img-gen-lora-name">${escapeHtml(name)}</span>
+            ${name === file ? '' : `<span class="better-img-gen-lora-file">${escapeHtml(file)}</span>`}
+        </span>`;
+}
+
+/**
+ * The nickname box for a card body. One `data-lora-nick` handler serves every
+ * panel, because what it edits is the file, not the row it was opened from.
+ */
+function loraNicknameField(model) {
+    if (!model) {
+        return `
+        <div class="better-img-gen-field" style="margin-bottom:8px;">
+            <label>Nickname</label>
+            <input type="text" class="better-img-gen-input" disabled placeholder="Choose a LoRA first">
+        </div>`;
+    }
+    const nick = String(getStoredSettings().loraLabels?.[model] || '');
+    return `
+        <div class="better-img-gen-field" style="margin-bottom:8px;">
+            <label>Nickname</label>
+            <input type="text" class="better-img-gen-input" data-lora-nick="${escapeHtml(model)}"
+                   value="${escapeHtml(nick)}" placeholder="${escapeHtml(loraDisplayName(model))}">
+            <div class="better-img-gen-field-hint">
+                Yours, not the file’s. Saved against the filename, so this LoRA reads the same in every
+                config, as a character’s LoRA and in the workbench. Clear it to go back to the filename.
+            </div>
+        </div>`;
+}
+
+/**
+ * Put a changed nickname everywhere it shows, without redrawing a panel out
+ * from under the box being typed in.
+ */
+function refreshLoraNames(model) {
+    const name = loraName(model);
+    const file = loraDisplayName(model);
+    for (const el of document.querySelectorAll('[data-lora-title]')) {
+        if (el.dataset.loraTitle !== model) continue;
+        const nameEl = el.querySelector('.better-img-gen-lora-name');
+        if (nameEl) nameEl.textContent = name;
+        const fileEl = el.querySelector('.better-img-gen-lora-file');
+        if (name === file) fileEl?.remove();
+        else if (fileEl) fileEl.textContent = file;
+        else el.insertAdjacentHTML('beforeend',
+            `<span class="better-img-gen-lora-file">${escapeHtml(file)}</span>`);
+    }
+    for (const el of document.querySelectorAll('.better-img-gen-wb-row-name')) {
+        if (el.dataset.model === model) el.textContent = name;
+    }
+    for (const option of document.querySelectorAll('.better-img-gen-lora-select option')) {
+        if (option.value === model) option.textContent = loraOptionLabel(model);
+    }
+}
+
+/**
+ * The nickname box changed. Saved as it is typed, like the other universal
+ * panels, and echoed into every header showing that file rather than redrawing
+ * the panel, which would take the focus out of the box mid-word.
+ */
+function onLoraNickname() {
+    const model = this.dataset.loraNick;
+    if (!model) return;
+    saveLoraLabel(model, this.value);
+    refreshLoraNames(model);
+}
+
+/** How one LoRA reads in a dropdown: nickname first, filename after it. */
+function loraOptionLabel(model) {
+    const name = loraName(model);
+    const file = loraDisplayName(model);
+    return name === file ? model : `${name} — ${model}`;
+}
+
+/**
+ * The LoRA dropdown. Same contract as serverSelectHtml, but every option is
+ * labelled by its nickname, since that is what the rest of the card now says.
+ */
+function loraSelectHtml(items, value, attrs) {
+    const options = serverOptions(items, value).map(o =>
+        `<option value="${escapeHtml(o.value)}"${o.selected ? ' selected' : ''}${o.missing ? ' class="better-img-gen-option-missing"' : ''}>${escapeHtml(loraOptionLabel(o.value))}</option>`,
+    ).join('');
+    return `
+        <select class="better-img-gen-select better-img-gen-lora-select" ${attrs}>
+            <option value=""${value ? '' : ' selected'}>— Select LoRA —</option>
+            ${options}
+        </select>`;
 }
 
 /** A dropdown of server-listed items that always keeps the stored value (Q21). */
@@ -4369,7 +4722,7 @@ function buildLoraCard(rule, s, index, total) {
                     <label class="better-img-gen-checkbox" title="Switch this LoRA on or off">
                         <input type="checkbox" data-lora-field="on"${rule.on ? ' checked' : ''}>
                     </label>
-                    <span class="better-img-gen-lora-name">${escapeHtml(loraDisplayName(rule.model))}</span>
+                    ${loraTitleHtml(rule.model)}
                     <span class="better-img-gen-badge better-img-gen-lora-mode-badge always">always</span>
                     <span class="better-img-gen-lora-readout">${escapeHtml(loraStrengthLabel(rule))}</span>
                 </span>
@@ -4386,8 +4739,9 @@ function buildLoraCard(rule, s, index, total) {
             <div class="better-img-gen-card-body">
                 <div class="better-img-gen-field" style="margin-bottom:8px;">
                     <label>LoRA</label>
-                    ${serverSelectHtml(s.cachedLoRAs, rule.model, '— Select LoRA —', 'data-lora-field="model"')}
+                    ${loraSelectHtml(s.cachedLoRAs, rule.model, 'data-lora-field="model"')}
                 </div>
+                ${loraNicknameField(rule.model)}
                 ${loraStrengthField('Strength', 'sm', rule.sm)}
                 <label class="better-img-gen-checkbox" style="margin:4px 0 8px;">
                     <input type="checkbox" data-lora-field="linked"${rule.linked ? ' checked' : ''}>
@@ -4535,7 +4889,7 @@ function buildTriggerCard(row, s, index, total) {
                     <label class="better-img-gen-checkbox" title="Switch this LoRA on or off">
                         <input type="checkbox" data-trigger-field="on"${row.on ? ' checked' : ''}>
                     </label>
-                    <span class="better-img-gen-lora-name">${escapeHtml(loraDisplayName(row.model))}</span>
+                    ${loraTitleHtml(row.model)}
                     ${triggerBadges(row)}
                     <span class="better-img-gen-base-summary">for ${escapeHtml(triggerBaseSummary(row))}</span>
                     <span class="better-img-gen-lora-readout">${escapeHtml(loraStrengthLabel(row))}</span>
@@ -4553,8 +4907,9 @@ function buildTriggerCard(row, s, index, total) {
             <div class="better-img-gen-card-body">
                 <div class="better-img-gen-field" style="margin-bottom:8px;">
                     <label>LoRA</label>
-                    ${serverSelectHtml(s.cachedLoRAs, row.model, '— Select LoRA —', 'data-trigger-field="model"')}
+                    ${loraSelectHtml(s.cachedLoRAs, row.model, 'data-trigger-field="model"')}
                 </div>
+                ${loraNicknameField(row.model)}
                 <div class="better-img-gen-field" style="margin-bottom:8px;">
                     <label>Base models this LoRA is for</label>
                     ${triggerBaseChips(row)}
@@ -4652,9 +5007,11 @@ function loraPickerRows(filter, inStackModels) {
     const inStack = inStackModels instanceof Set
         ? inStackModels
         : new Set((configDraft?.loraRules || []).map(r => r.model).filter(Boolean));
-    const q = String(filter || '').trim().toLowerCase();
+    const labels = getStoredSettings().loraLabels;
     const all = serverOptions(getStoredSettings().cachedLoRAs, '').map(o => o.value);
-    const shown = all.filter(f => !q || f.toLowerCase().includes(q));
+    // Searching matches the nickname as well as the path: a LoRA you have
+    // named is one you will go looking for by that name.
+    const shown = all.filter(f => loraMatchesText(f, labels, filter));
 
     const rows = shown.map(f => {
         const parts = f.replace(/\\/g, '/').split('/');
@@ -4663,8 +5020,11 @@ function loraPickerRows(filter, inStackModels) {
         return `
             <label class="better-img-gen-pick${added ? ' added' : ''}">
                 <input type="checkbox" value="${escapeHtml(f)}"${added ? ' disabled' : ''}>
-                <span class="better-img-gen-pick-folder">${escapeHtml(folder)}</span>
-                <span>${escapeHtml(loraDisplayName(f))}</span>
+                ${loraThumbHtml(f, 'better-img-gen-pick-thumb')}
+                <span class="better-img-gen-pick-names">
+                    <span class="better-img-gen-pick-name">${escapeHtml(loraLabel(f, labels))}</span>
+                    <span class="better-img-gen-pick-file">${escapeHtml(folder)}${escapeHtml(loraDisplayName(f))}</span>
+                </span>
                 ${added ? '<span class="better-img-gen-pick-note">in stack</span>' : ''}
             </label>`;
     }).join('');
@@ -4703,6 +5063,7 @@ function askLoraFiles(inStackModels, title = 'Add LoRAs to this config') {
                 <div class="better-img-gen-pick-count" id="better-img-gen-pick-count">${escapeHtml(first.note)}</div>
             </div>
         `).appendTo('body');
+        hydrateLoraThumbs($dlg[0]);
 
         let chosen = [];
         const add = () => {
@@ -4720,6 +5081,7 @@ function askLoraFiles(inStackModels, title = 'Add LoRAs to this config') {
             $dlg.find('#better-img-gen-pick-list input').each((_, el) => {
                 if (ticked.has(el.value)) el.checked = true;
             });
+            hydrateLoraThumbs($dlg.find('#better-img-gen-pick-list')[0]);
         });
 
         $dlg.dialog({
@@ -4816,7 +5178,7 @@ function askLoraTriggers(filename, selected) {
 
         $dlg.dialog({
             dialogClass: 'better-img-gen-dialog',
-            title: `Activation tags — ${loraDisplayName(filename)}`,
+            title: `Activation tags — ${loraName(filename)}`,
             modal: true,
             width: 560,
             height: 520,
@@ -4928,11 +5290,15 @@ function characterLoraBlock(name, c, s, baseModel) {
     const applies = characterLoraApplies(c, baseModel);
     return `
         <div class="better-img-gen-char-lora">
-            <div class="better-img-gen-char-lora-head">Character LoRA</div>
+            <div class="better-img-gen-char-lora-head">
+                <span class="better-img-gen-char-lora-label">Character LoRA</span>
+                ${c.model ? loraTitleHtml(c.model) : ''}
+            </div>
             <div class="better-img-gen-field" style="margin-bottom:8px;">
                 <label>LoRA</label>
-                ${serverSelectHtml(s.cachedLoRAs, c.model, '— Select LoRA —', 'data-char-field="model"')}
+                ${loraSelectHtml(s.cachedLoRAs, c.model, 'data-char-field="model"')}
             </div>
+            ${loraNicknameField(c.model)}
             <div class="better-img-gen-field" style="margin-bottom:8px;">
                 <label>Keyword</label>
                 <input type="text" class="better-img-gen-input" data-char-field="keyword"

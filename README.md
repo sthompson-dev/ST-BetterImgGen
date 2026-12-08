@@ -13,6 +13,7 @@ A powerful replacement extension for SillyTavern's built-in Stable Diffusion ext
 - **LoRA Themes** — Describe a trigger LoRA with **Use when** and the LLM is told about it through `[[loras]]` before it writes the prompt, so it aims at that keyword deliberately instead of hitting it by chance
 - **Image Workbench** — an advanced edit screen on every generated image: the image and its attempts beside the prompt, the seed and the LoRA stack. Tweak, regenerate and compare, with the seed locked so a difference is your edit and not new noise; attempts are held in the screen until you accept one, and the stack you arrive at can be saved back over that of the config the image was made under
 - **Per-Character SD Tags** — Store character tags once and have tag-format configs swap them in for `[[Name]]`
+- **LoRA nicknames and thumbnails** — Name a LoRA what you actually call it, and see the preview image ComfyUI serves for it, on every card, every stack row and in the Add-LoRA picker
 - **Character LoRAs** — Give a character a LoRA of their own and it loads whenever they turn up in a prompt, with its keyword injected where their tags go rather than at the front of the prompt
 - **Full Generation Pipeline** — From chat context to ComfyUI image output with swipe history
 - **Wand Menu** — Generate, configure and manage character tags from the extensions bar
@@ -155,6 +156,35 @@ prompt in the same order; a character's keyword is the exception and goes in bes
 The same LoRA file set up in two configs becomes one row: the union of its keywords and of the base models
 of the configs it came from, the first condition written, and the first row's strengths. You are told how
 many moved and how many merged — check their base models afterwards.
+
+### Naming LoRAs, and seeing them
+
+`mjV6.safetensors` tells you nothing, and the file's own metadata is no better: across real LoRAs
+`modelspec.title` and `ss_output_name` are usually whatever the trainer's output folder was called, so
+they read as *lora* or *sdxl* far more often than as anything you would say out loud. So the name is
+yours to give.
+
+**Nicknames.** Every LoRA card has a **Nickname** box. It is saved against the filename, not the row, so
+naming a file once names it everywhere — in each config's style stack, in the universal trigger list, on a
+character, in the workbench and in the picker. Searching matches the nickname as well as the path. Clear
+the box and the LoRA goes back to reading as its filename.
+
+**Thumbnails.** ComfyUI serves a preview image for any model file, and the extension shows it beside the
+name. It comes from an image sitting next to the LoRA with the same name:
+
+```
+loras/style/mjV6.safetensors
+loras/style/mjV6.png            ← this, or mjV6.preview.png — any image type
+```
+
+Covers embedded in the safetensors itself are used too, where a file has them. A LoRA with no preview
+shows an empty frame and works exactly as before, so there is nothing to set up and nothing to break.
+Thumbnails need ComfyUI v0.3.10 or newer; on anything older they are simply absent. No CivitAI lookup is
+involved — nothing leaves your network.
+
+> Thumbnails load fastest with server plugin **v1.2.0 or newer**, which passes images through as images.
+> An older plugin still shows them, more slowly, via base64. Re-copy `st-betterimgen.cjs` and restart
+> SillyTavern to update it.
 
 ### Character LoRAs
 

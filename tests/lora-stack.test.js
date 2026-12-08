@@ -5,6 +5,7 @@ import {
     selectActiveLoras, applyLoraTriggers, pendingLoraTriggers, matchLoraKeywords, containsPhrase,
     injectLoraChain, findModelOutputNode, findClipOutputNode,
     loraStrength, loraClipStrength, loraDisplayName, describeLoraStack,
+    loraLabel, loraMatchesText,
     findPixaromaNode, parsePixaromaState, buildPixaromaState, writePixaromaState,
     applyLoraStack, markLikelyTriggers, PIXAROMA_CLASS, PIXAROMA_STATE_INPUT,
     buildLoraGuidance, loraGuidanceLines, loraGuidanceEntries,
@@ -728,4 +729,43 @@ test('composeStack without character rows is unchanged', () => {
 test('the console line names the character behind the row', () => {
     const stack = characterStackRows([fired()]);
     assert.match(describeLoraStack(stack), /\(character: Celeste\)/);
+});
+
+// ── Nicknames ─────────────────────────────────────────────
+
+test('a LoRA reads by its nickname when it has one', () => {
+    const labels = { 'style/mjV6.safetensors': 'Midjourney look' };
+    assert.equal(loraLabel('style/mjV6.safetensors', labels), 'Midjourney look');
+});
+
+test('without a nickname it reads exactly as it did before: the stemmed filename', () => {
+    const labels = { 'other.safetensors': 'Other' };
+    assert.equal(loraLabel('style/mjV6.safetensors', labels), 'mjV6');
+    assert.equal(loraLabel('style/mjV6.safetensors', {}), 'mjV6');
+    assert.equal(loraLabel('style/mjV6.safetensors', undefined), 'mjV6');
+    assert.equal(loraLabel('style/mjV6.safetensors', labels), loraDisplayName('style/mjV6.safetensors'));
+});
+
+test('a nickname of nothing but spaces does not hide the filename', () => {
+    assert.equal(loraLabel('mjV6.safetensors', { 'mjV6.safetensors': '   ' }), 'mjV6');
+});
+
+test('no LoRA chosen still says so', () => {
+    assert.equal(loraLabel('', { '': 'nope' }), '— no LoRA chosen —');
+});
+
+test('a filter matches the nickname, the filename and the folder it sits in', () => {
+    const labels = { 'style/mjV6.safetensors': 'Midjourney look' };
+    const f = 'style/mjV6.safetensors';
+    assert.equal(loraMatchesText(f, labels, 'midjourney'), true);
+    assert.equal(loraMatchesText(f, labels, 'LOOK'), true);
+    assert.equal(loraMatchesText(f, labels, 'mjv6'), true);
+    assert.equal(loraMatchesText(f, labels, 'style/'), true);
+    assert.equal(loraMatchesText(f, labels, 'tarot'), false);
+});
+
+test('an empty filter matches everything', () => {
+    assert.equal(loraMatchesText('a.safetensors', {}, ''), true);
+    assert.equal(loraMatchesText('a.safetensors', {}, '   '), true);
+    assert.equal(loraMatchesText('a.safetensors', {}, undefined), true);
 });

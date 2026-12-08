@@ -1180,12 +1180,6 @@ select.better-img-gen-base-add {
     flex: 0 0 auto;
 }
 
-.better-img-gen-pick-folder {
-    color: #8a7a60;
-    font-size: 11px;
-    flex: 0 0 auto;
-}
-
 .better-img-gen-pick-note {
     margin-left: auto;
     font-size: 10px;
@@ -1937,4 +1931,125 @@ select.better-img-gen-base-add {
 .better-img-gen-wb-readonly b {
     color: #e08a4e;
     font-weight: normal;
+}
+
+/* ── LoRA thumbnails and nicknames ──────────────────────
+   The thumbnail is a placeholder until an image loads into it, because most
+   libraries have previews for only some of their LoRAs and a broken image
+   icon would be worse than the empty frame. */
+
+.better-img-gen-lora-thumb {
+    flex: 0 0 auto;
+    width: 34px;
+    height: 34px;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    background: #1a1714;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.better-img-gen-lora-thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+/* The empty frame is drawn, not written: a glyph placeholder depends on the
+   font having it, and a missing one shows as a hex box. */
+.better-img-gen-lora-thumb.empty {
+    border-style: dashed;
+    background-image: repeating-linear-gradient(
+        45deg, #241f1b 0 3px, transparent 3px 7px);
+}
+
+.better-img-gen-lora-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    flex: 1;
+    min-width: 0;
+}
+
+.better-img-gen-lora-file {
+    font-size: 10px;
+    color: #8a7a60;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-lora-card.off .better-img-gen-lora-thumb,
+.better-img-gen-lora-card.off .better-img-gen-lora-file {
+    opacity: 0.45;
+}
+
+/* Picker rows: a bigger frame, since choosing is the thing thumbnails are for. */
+.better-img-gen-pick-thumb {
+    width: 40px;
+    height: 40px;
+}
+
+.better-img-gen-pick-names {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    flex: 1;
+    min-width: 0;
+}
+
+.better-img-gen-pick-name {
+    color: #f0dcc0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-pick-file {
+    font-size: 10px;
+    color: #8a7a60;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Workbench rows are tighter than cards, so the frame is too. */
+.better-img-gen-wb-thumb {
+    width: 26px;
+    height: 26px;
+}
+
+.better-img-gen-wb-row.off .better-img-gen-wb-thumb {
+    opacity: 0.45;
+}
+
+/* The character card names its LoRA beside the section heading. */
+.better-img-gen-char-lora-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.better-img-gen-char-lora-label {
+    flex: 0 0 auto;
+}
+
+.better-img-gen-char-lora-head .better-img-gen-lora-thumb {
+    width: 28px;
+    height: 28px;
+}
+
+.better-img-gen-char-lora-head .better-img-gen-lora-name {
+    font-size: 12px;
+    text-transform: none;
+    letter-spacing: 0;
+    color: #f0dcc0;
+}
+
+.better-img-gen-char-lora-head .better-img-gen-lora-file {
+    text-transform: none;
+    letter-spacing: 0;
 }

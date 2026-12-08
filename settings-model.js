@@ -11,6 +11,7 @@
 //   Style   = { id, model, on, sm, sc, linked, triggers }            (config.loraRules)
 //   Trigger = { id, model, on, bases, keywords, useWhen, sm, sc, linked, triggers }
 //   configLinks = { "<card avatar filename>": { configId, label } }
+//   loraLabels  = { "<lora filename>": "<the nickname the user gave it>" }
 // ============================================================
 
 import { normalizeConfigLinks, pruneConfigLinks } from './config-links.js';
@@ -158,6 +159,16 @@ const UNIVERSAL_DEFAULTS = {
     // whichever configs their base models cover. Shared by every config, so a
     // dungeon LoRA is described once rather than once per config.
     triggerLoras: [],
+
+    // What the user calls each LoRA file, keyed by the filename ComfyUI lists.
+    //
+    // Universal rather than per-config, and keyed by file rather than by row,
+    // because one file is one thing: the name you give `mjV6.safetensors` in a
+    // style stack is the name it should answer to as a character's LoRA and in
+    // the workbench. The file's own metadata is no help here — in practice
+    // `modelspec.title` is the trainer's output folder, so it reads as "lora"
+    // or "sdxl" far more often than it reads as anything a person would say.
+    loraLabels: {},
 
     // Cached ComfyUI data
     cachedModels: [],
@@ -376,6 +387,41 @@ export function normalizeCharacters(input) {
 export function characterIsEmpty(record) {
     const c = normalizeCharacter(record);
     return c.tags.trim() === '' && c.model === '';
+}
+
+// ── LoRA nicknames ────────────────────────────────────────
+
+/**
+ * The stored nickname map, cleaned: filenames trimmed, nicknames trimmed, and
+ * anything blank on either side dropped.
+ *
+ * A blank nickname is not stored as an empty string because that is how the
+ * field is cleared — an entry with no text in it would otherwise sit in the
+ * settings for ever, and every lookup would have to special-case it.
+ */
+export function normalizeLoraLabels(input) {
+    const out = {};
+    for (const [model, nick] of Object.entries(isPlainObject(input) ? input : {})) {
+        const key = String(model).trim();
+        const label = typeof nick === 'string' ? nick.trim() : '';
+        if (key && label) out[key] = label;
+    }
+    return out;
+}
+
+/**
+ * Set or clear one nickname, returning a new map.
+ *
+ * The LoRAs a nickname belongs to outlive the rows that point at them, so
+ * clearing a nickname deletes the key rather than blanking it.
+ */
+export function withLoraLabel(labels, model, nick) {
+    const out = normalizeLoraLabels(labels);
+    const key = String(model || '').trim();
+    const label = String(nick ?? '').trim();
+    if (!key) return out;
+    if (label) out[key] = label; else delete out[key];
+    return out;
 }
 
 /**
@@ -650,6 +696,7 @@ export function normalizeSettings(input) {
         .filter(isPlainObject)
         .map(t => ({ ...t, id: typeof t.id === 'string' && t.id ? t.id : makeId('tpl') }));
     raw.characterTags = normalizeCharacters(raw.characterTags);
+    raw.loraLabels = normalizeLoraLabels(raw.loraLabels);
     raw.triggerLoras = (Array.isArray(raw.triggerLoras) ? raw.triggerLoras : [])
         .filter(isPlainObject).map(normalizeTriggerLora);
 

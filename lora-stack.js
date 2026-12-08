@@ -60,6 +60,34 @@ export function loraDisplayName(model) {
     return String(model).split(/[\\/]/).pop().replace(/\.safetensors$/i, '');
 }
 
+/**
+ * What to call a LoRA on screen: the user's nickname for the file, falling
+ * back to the stemmed filename.
+ *
+ * Nicknames are keyed by the filename exactly as ComfyUI lists it, so a row
+ * pointing at the same file reads the same wherever it turns up — a config's
+ * style stack, the universal trigger list, a character, the workbench.
+ *
+ * @param {string} model    the LoRA filename
+ * @param {object} [labels] the stored `loraLabels` map
+ */
+export function loraLabel(model, labels) {
+    // No file, no name to give it: a row with nothing chosen says so, whatever
+    // an empty key in the map might claim.
+    if (!model) return loraDisplayName(model);
+    const nick = labels && typeof labels === 'object'
+        ? String(labels[model] ?? '').trim()
+        : '';
+    return nick || loraDisplayName(model);
+}
+
+/** Does the nickname or the filename contain `query`? For filter boxes. */
+export function loraMatchesText(model, labels, query) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return true;
+    return `${model || ''} ${loraLabel(model, labels)}`.toLowerCase().includes(q);
+}
+
 /** Does any of this row's keywords appear in the prompt as a whole phrase? */
 export function matchLoraKeywords(prompt, rule) {
     const keywords = splitLoraList(rule?.keywords);
