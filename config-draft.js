@@ -6,14 +6,17 @@
 // `node --test tests/config-draft.test.js`.
 //
 // Save model (Q11, option A):
-//   - Config panels (Generation / Modes / LoRA) edit a draft of the active
-//     config. Save commits it, Revert throws it away. Generation always reads
-//     the saved config.
+//   - Config panels (Generation / Modes / Style LoRAs) edit a draft of the
+//     active config. Save commits it, Revert throws it away. Generation always
+//     reads the saved config.
 //   - The config name is not part of the draft: Rename applies at once.
-//   - Universal panels write straight to the stored settings.
+//   - Universal panels — Trigger LoRAs among them — write straight to the
+//     stored settings.
 // ============================================================
 
 import { createConfig, makeId, DIALECTS, PER_CONFIG_KEYS } from './settings-model.js';
+import { loraDisplayName } from './lora-stack.js';
+import { pruneConfigLinks } from './config-links.js';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -125,7 +128,13 @@ export function renameConfig(settings, id, name) {
     return config;
 }
 
-/** Delete, refused on the last config. If it was active, its neighbour becomes active. */
+/**
+ * Delete, refused on the last config. If it was active, its neighbour becomes
+ * active; any card links pointing at it go with it.
+ *
+ * @returns {{unlinked: string[]}} the cards that lost a link, by label, so the
+ *   caller can say so rather than leaving the user to find out later.
+ */
 export function deleteConfig(settings, id) {
     if (settings.configs.length <= 1) throw new Error('The last config cannot be deleted.');
     const index = settings.configs.findIndex(c => c.id === id);
@@ -134,6 +143,9 @@ export function deleteConfig(settings, id) {
     if (settings.activeConfigId === id) {
         settings.activeConfigId = settings.configs[Math.min(index, settings.configs.length - 1)].id;
     }
+    const { links, removed } = pruneConfigLinks(settings.configLinks, settings.configs.map(c => c.id));
+    settings.configLinks = links;
+    return { unlinked: removed };
 }
 
 // ── Modes (on the draft) ──────────────────────────────────
@@ -230,8 +242,21 @@ export function missingServerValues(config, caches) {
     for (const field of SERVER_FIELDS) {
         if (isMissing(config[field.key], caches[field.cache])) missing.push({ label: field.label, value: config[field.key] });
     }
-    (config.loraRules || []).forEach((rule, i) => {
-        if (isMissing(rule?.model, caches.cachedLoRAs)) missing.push({ label: `LoRA rule ${i + 1}`, value: rule.model });
+    (config.loraRules || []).forEach((rule) => {
+        // Named, not numbered: a stack can be long, and "LoRA rule 14" tells
+        // the user nothing about which row to go and look at.
+        if (isMissing(rule?.model, caches.cachedLoRAs)) {
+            missing.push({ label: `Style LoRA ${loraDisplayName(rule.model)}`, value: rule.model });
+        }
+    });
+    // The universal rows are reported here too: they render through this
+    // config as much as its own do, and a missing file fails the generation
+    // whichever list it came from.
+    (caches.triggerLoras || []).forEach((row) => {
+        if (!Array.isArray(row?.bases) || !row.bases.includes(config.baseModel)) return;
+        if (isMissing(row?.model, caches.cachedLoRAs)) {
+            missing.push({ label: `Trigger LoRA ${loraDisplayName(row.model)}`, value: row.model });
+        }
     });
     return missing;
 }

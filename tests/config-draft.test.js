@@ -166,14 +166,43 @@ test('Q21: a stored value missing from a known server list stays selectable and 
 test('Q21: missingServerValues reports only against non-empty lists', () => {
     const config = {
         model: 'old.safetensors', vae: '', sampler: 'euler', scheduler: 'karras',
+        baseModel: 'illustrious',
         loraRules: [{ model: 'here.safetensors' }, { model: 'gone.safetensors' }],
     };
     const caches = {
         cachedModels: ['new.safetensors'], cachedVAEs: [], cachedSamplers: ['euler'],
         cachedSchedulers: [], cachedLoRAs: ['here.safetensors'],
+        triggerLoras: [
+            // Universal, but it renders through this config, so a file that is
+            // not on the server is this config's problem too.
+            { model: 'alsogone.safetensors', bases: ['illustrious'] },
+            // For another base: it cannot load here, so it is not reported here.
+            { model: 'elsewhere.safetensors', bases: ['pony'] },
+        ],
     };
     assert.deepEqual(missingServerValues(config, caches), [
         { label: 'Model', value: 'old.safetensors' },
-        { label: 'LoRA rule 2', value: 'gone.safetensors' },
+        { label: 'Style LoRA gone', value: 'gone.safetensors' },
+        { label: 'Trigger LoRA alsogone', value: 'alsogone.safetensors' },
     ]);
+});
+
+test('deleting a config unlinks the cards that pointed at it', () => {
+    const s = fresh();
+    const second = addConfig(s, { name: 'Photoreal', dialect: 'prose' });
+    const first = s.configs.find(c => c.id !== second.id);
+    s.configLinks = {
+        'celeste.png': { configId: second.id, label: 'Celeste' },
+        'mira.png': { configId: first.id, label: 'Mira' },
+    };
+
+    const { unlinked } = deleteConfig(s, second.id);
+    assert.deepEqual(unlinked, ['Celeste'], 'reported by label so the user is told who lost one');
+    assert.deepEqual(Object.keys(s.configLinks), ['mira.png']);
+});
+
+test('deleting a config with no links attached reports none', () => {
+    const s = fresh();
+    const second = addConfig(s, { name: 'Second', dialect: 'tags' });
+    assert.deepEqual(deleteConfig(s, second.id).unlinked, []);
 });

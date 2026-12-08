@@ -188,6 +188,21 @@
     width: 100%;
     box-sizing: border-box;
     cursor: pointer;
+    /* The open list is drawn by the browser, not by the box above: without
+       this it comes up in the light system palette whatever the box says. */
+    color-scheme: dark;
+}
+
+/* Engines that ignore color-scheme on the list still honour these. */
+.better-img-gen-select option,
+.better-img-gen-select optgroup {
+    background: #2f2a26;
+    color: #d4c4a8;
+}
+
+.better-img-gen-select option:checked {
+    background: #3d3530;
+    color: #e08a4e;
 }
 
 .better-img-gen-select:focus {
@@ -400,36 +415,128 @@
 
 /* ── jQuery UI Dialog Overrides ────────────────────────── */
 
+/* Every dialog this extension opens is given dialogClass:
+   'better-img-gen-dialog', so these rules replace jQuery UI's light default
+   theme wholesale — without the class the chrome stays light grey while the
+   content inside it is dark. */
+
 .ui-dialog.better-img-gen-dialog {
     background: #1e1b18;
+    background-image: none;
     border: 1px solid #5a4a3a;
     border-radius: 4px;
     padding: 0;
+    color: #d4c4a8;
+    /* Scrollbars, dropdown lists and every other widget the browser draws
+       itself inside this dialog. */
+    color-scheme: dark;
 }
 
 .ui-dialog.better-img-gen-dialog .ui-dialog-titlebar {
     background: #2f2a26;
+    background-image: none;
+    border: none;
     border-bottom: 1px solid #3d3530;
     color: #e08a4e;
     font-family: 'Consolas', 'Courier New', monospace;
     font-size: 14px;
+    font-weight: normal;
     padding: 8px 16px;
     border-radius: 4px 4px 0 0;
 }
 
+.ui-dialog.better-img-gen-dialog .ui-dialog-title {
+    color: #e08a4e;
+}
+
+/* jQuery UI draws the ✕ as a sprite from its own light theme image, which is
+   all but invisible here. Hide the sprite and draw the glyph instead. */
 .ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close {
     background: none;
+    background-image: none;
     border: none;
+    box-shadow: none;
     color: #8a7a60;
+    width: 22px;
+    height: 22px;
+    right: 10px;
+    margin-top: -11px;
+    padding: 0;
+    text-indent: 0;
+    overflow: hidden;
+    /* The button also carries the literal text "Close" next to the sprite;
+       collapsing the font size hides it so only the glyph below shows. */
+    font-size: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close .ui-icon,
+.ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close .ui-button-icon-space {
+    display: none;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close::before {
+    content: '✕';
+    font-size: 13px;
+    line-height: 1;
 }
 
 .ui-dialog.better-img-gen-dialog .ui-dialog-titlebar-close:hover {
+    background: #3d3530;
+    border: none;
     color: #e08a4e;
 }
 
 .ui-dialog.better-img-gen-dialog .ui-dialog-content {
     padding: 0;
     background: #1e1b18;
+    color: #d4c4a8;
+}
+
+/* Dialogs built with jQuery UI's `buttons` option get its button pane; the
+   buttons in it are jQuery UI widgets, not our own .better-img-gen-btn. */
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane {
+    background: #2f2a26;
+    background-image: none;
+    border: none;
+    border-top: 1px solid #3d3530;
+    margin: 0;
+    padding: 8px 12px;
+    border-radius: 0 0 4px 4px;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane .ui-button,
+.ui-dialog.better-img-gen-dialog .menu-button {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 12px;
+    padding: 4px 12px;
+    background: #3d3530;
+    background-image: none;
+    color: #d4c4a8;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane .ui-button:hover,
+.ui-dialog.better-img-gen-dialog .menu-button:hover {
+    background: #5a4a3a;
+    border-color: #5a4a3a;
+    color: #e08a4e;
+}
+
+.ui-dialog.better-img-gen-dialog .ui-dialog-buttonpane .ui-button:focus,
+.ui-dialog.better-img-gen-dialog .menu-button:focus {
+    outline: none;
+    border-color: #e08a4e;
+}
+
+/* Another sprite from the light theme, a pale triangle on the dark corner. */
+.ui-dialog.better-img-gen-dialog .ui-resizable-handle {
+    background-image: none;
 }
 
 /* ── Generation Settings Grid ──────────────────────────── */
@@ -626,4 +733,1854 @@
 .better-img-gen-mode-actions .better-img-gen-select {
     width: auto;
     min-width: 220px;
+}
+
+/* ── LoRA stack ─────────────────────────────────────────── */
+
+.better-img-gen-lora-summary {
+    font-size: 11px;
+    color: #8a7a60;
+    margin-bottom: 8px;
+}
+
+.better-img-gen-lora-summary:empty {
+    display: none;
+}
+
+.better-img-gen-lora-card .better-img-gen-card-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.better-img-gen-lora-card .better-img-gen-card-title .better-img-gen-badge {
+    margin-left: 0;
+}
+
+/* A switched-off LoRA stays legible but clearly inert. */
+.better-img-gen-lora-card.off .better-img-gen-lora-name,
+.better-img-gen-lora-card.off .better-img-gen-lora-readout {
+    opacity: 0.45;
+    text-decoration: line-through;
+}
+
+.better-img-gen-lora-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-lora-readout {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 11px;
+    color: #e08a4e;
+}
+
+.better-img-gen-lora-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-lora-controls .better-img-gen-btn {
+    padding: 2px 7px;
+    line-height: 1.2;
+}
+
+.better-img-gen-lora-strength {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+
+.better-img-gen-lora-strength > label {
+    flex: 0 0 90px;
+    font-size: 11px;
+    color: #8a7a60;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+/*
+ * An author `display` beats the UA stylesheet's `[hidden] { display: none }`,
+ * so the flex containers this panel folds away need it spelled out. Without
+ * this the keyword field stays visible in `always` mode.
+ */
+.better-img-gen-field[hidden],
+.better-img-gen-lora-strength[hidden] {
+    display: none;
+}
+
+.better-img-gen-range {
+    flex: 1;
+    accent-color: #e08a4e;
+    min-width: 0;
+}
+
+.better-img-gen-lora-number {
+    flex: 0 0 70px;
+    width: 70px;
+}
+
+.better-img-gen-field-hint {
+    font-size: 10px;
+    color: #8a7a60;
+    margin-top: 3px;
+}
+
+/* ── Filter row above the stack ──────────────────────────── */
+
+.better-img-gen-filterbar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 10px;
+}
+
+.better-img-gen-filterbar .better-img-gen-input {
+    flex: 1;
+    min-width: 0;
+}
+
+/* ── Always | Triggered ──────────────────────────────────── */
+
+.better-img-gen-seg {
+    display: inline-flex;
+    align-self: flex-start;
+    border: 1px solid #4a4038;
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.better-img-gen-seg-btn {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 12px;
+    padding: 5px 20px;
+    cursor: pointer;
+    background: #272320;
+    color: #8a7a60;
+    border: none;
+    border-right: 1px solid #4a4038;
+}
+
+.better-img-gen-seg-btn:last-child {
+    border-right: none;
+}
+
+.better-img-gen-seg-btn:hover {
+    background: #332e29;
+    color: #d4c4a8;
+}
+
+.better-img-gen-seg-btn.on {
+    background: #e07b39;
+    color: #fff4e6;
+}
+
+/* The badge takes its colour from the mode, so a folded row still reads. */
+.better-img-gen-badge.always {
+    border-color: #4a6a4a;
+    color: #80c080;
+}
+
+.better-img-gen-badge.triggered {
+    border-color: #6a5430;
+    color: #d9a84e;
+}
+
+/* ── Rows described to the LLM through [[loras]] ─────────── */
+
+.better-img-gen-badge.guided {
+    background: #3a2d1f;
+    border-color: #5a4028;
+    color: #e08a4e;
+}
+
+.better-img-gen-badge.needs-keyword {
+    background: #4a2a2a;
+    border-color: #8a5050;
+    color: #ff8080;
+}
+
+.better-img-gen-lora-usewhen {
+    line-height: 1.5;
+}
+
+/* The composed line, so the user can see what the LLM will be sent. */
+code.better-img-gen-lora-sent {
+    color: #e08a4e;
+    word-break: break-word;
+}
+
+.better-img-gen-field-warn {
+    font-size: 10px;
+    color: #d8b060;
+    margin-top: 3px;
+    line-height: 1.5;
+}
+
+.better-img-gen-guide-preview {
+    background: #191512;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    padding: 8px 10px;
+    margin-bottom: 4px;
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 12px;
+    max-height: 160px;
+    overflow-y: auto;
+}
+
+.better-img-gen-guide-line {
+    color: #e08a4e;
+    line-height: 1.7;
+    word-break: break-word;
+}
+
+.better-img-gen-guide-empty {
+    color: #8a7a60;
+    font-style: italic;
+}
+
+/* ── Trigger words on a row ──────────────────────────────── */
+
+.better-img-gen-trigger-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+.better-img-gen-chip-sm {
+    font-size: 11px;
+    padding: 2px 9px;
+    border-radius: 10px;
+    background: #3a2d1f;
+    border: 1px solid #5a4028;
+    color: #e08a4e;
+}
+
+.better-img-gen-chip-none {
+    font-size: 11px;
+    color: #8a7a60;
+    font-style: italic;
+}
+
+/* ── Base models on a trigger LoRA ───────────────────────── */
+
+.better-img-gen-base-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+/* A chip is the control, not a label: ticked ones are filled, the rest are
+   outlined, so a row's coverage reads at a glance without opening a menu. */
+.better-img-gen-base-chip {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 11px;
+    padding: 2px 10px;
+    border-radius: 10px;
+    cursor: pointer;
+    background: #1e1b18;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+    user-select: none;
+}
+
+.better-img-gen-base-chip:hover {
+    border-color: #e08a4e;
+    color: #e08a4e;
+}
+
+.better-img-gen-base-chip.on {
+    border-style: solid;
+    background: #3a2d1f;
+    border-color: #5a4028;
+    color: #e08a4e;
+}
+
+/* The active config's own base, so "will this fire for me?" is answerable
+   without leaving the panel. */
+.better-img-gen-base-chip.here {
+    box-shadow: inset 0 0 0 1px #80c080;
+}
+
+select.better-img-gen-base-add {
+    width: auto;
+    font-size: 11px;
+    padding: 2px 6px;
+}
+
+.better-img-gen-base-summary {
+    font-size: 11px;
+    color: #8a7a60;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.better-img-gen-lora-card.off .better-img-gen-base-summary {
+    opacity: 0.45;
+}
+
+/* ── LoRA dialogs (Add LoRA, trigger words) ──────────────── */
+
+.better-img-gen-dialog {
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 13px;
+    color: #d4c4a8;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    box-sizing: border-box;
+}
+
+.better-img-gen-dlg-meta {
+    font-size: 11px;
+    color: #8a7a60;
+    line-height: 1.6;
+    margin-bottom: 10px;
+}
+
+.better-img-gen-dlg-file {
+    color: #9a8a70;
+    word-break: break-all;
+}
+
+.better-img-gen-dlg-label {
+    font-size: 11px;
+    color: #e08a4e;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 7px;
+}
+
+.better-img-gen-btn-link {
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 11px;
+    color: #8a7a60;
+    text-decoration: underline;
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+.better-img-gen-btn-link:hover {
+    color: #e08a4e;
+}
+
+/* ── Trigger-word chips ──────────────────────────────────── */
+
+.better-img-gen-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    overflow-y: auto;
+    align-content: flex-start;
+    flex: 1;
+    min-height: 60px;
+}
+
+.better-img-gen-chip {
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 13px;
+    cursor: pointer;
+    background: #272320;
+    border: 1px solid #4a4038;
+    color: #d4c4a8;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    user-select: none;
+    height: fit-content;
+}
+
+.better-img-gen-chip:hover {
+    border-color: #e08a4e;
+}
+
+.better-img-gen-chip.sel {
+    background: #3a2d1f;
+    border-color: #e08a4e;
+    color: #e08a4e;
+}
+
+.better-img-gen-chip-n {
+    font-size: 10px;
+    color: #8a7a60;
+}
+
+.better-img-gen-chip.sel .better-img-gen-chip-n {
+    color: #b8864e;
+}
+
+/* A tag frequent enough to look like a real trigger word. */
+.better-img-gen-chip.likely {
+    border-color: #d9a84e;
+}
+
+.better-img-gen-chip.likely .better-img-gen-chip-n {
+    color: #d9a84e;
+}
+
+/* ── Add-LoRA picker ─────────────────────────────────────── */
+
+.better-img-gen-picklist {
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    overflow-y: auto;
+    background: #272320;
+    flex: 1;
+    min-height: 120px;
+}
+
+.better-img-gen-pick {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 10px;
+    border-bottom: 1px solid #332c27;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.better-img-gen-pick:last-child {
+    border-bottom: none;
+}
+
+.better-img-gen-pick:hover {
+    background: #332e29;
+}
+
+.better-img-gen-pick.added {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.better-img-gen-pick.added:hover {
+    background: none;
+}
+
+.better-img-gen-pick input {
+    accent-color: #e08a4e;
+    margin: 0;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-pick-note {
+    margin-left: auto;
+    font-size: 10px;
+    color: #8a7a60;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-pick-empty,
+.better-img-gen-pick-count {
+    font-size: 11px;
+    color: #8a7a60;
+    padding: 8px 10px;
+}
+
+.better-img-gen-pick-count {
+    padding: 8px 0 0;
+}
+
+/* A row the stack filter has hidden. */
+.better-img-gen-lora-card[hidden] {
+    display: none;
+}
+
+/* ── Image Workbench ───────────────────────────────────── */
+/*
+ * The advanced edit screen for one generated image: image and attempts on the
+ * left, prompt / seed / LoRA stack on the right. Compact rows, not the
+ * settings panel's cards — here the stack is being tuned, not authored.
+ */
+
+.better-img-gen-wb {
+    display: flex;
+    flex-direction: column;
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 13px;
+    color: #d4c4a8;
+    background: #1e1b18;
+    height: 100%;
+    padding: 0;
+}
+
+.better-img-gen-wb-body {
+    display: grid;
+    grid-template-columns: 1fr 420px;
+    flex: 1;
+    min-height: 0;
+}
+
+.better-img-gen-wb-spacer {
+    flex: 1;
+}
+
+/* ── Image side ────────────────────────────────────────── */
+
+.better-img-gen-wb-image {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: #171412;
+    padding: 12px;
+}
+
+.better-img-gen-wb-main {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.better-img-gen-wb-viewer {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #0f0d0b;
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.better-img-gen-wb-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+.better-img-gen-wb-viewer.busy::after {
+    content: "Generating…";
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(15, 13, 11, 0.78);
+    color: #e08a4e;
+    letter-spacing: 1px;
+}
+
+.better-img-gen-wb-caption {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 8px 2px 0;
+    font-size: 11px;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-caption b {
+    color: #d4c4a8;
+    font-weight: normal;
+}
+
+.better-img-gen-wb-pill {
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 2px;
+    background: #3a2d1f;
+    color: #e08a4e;
+    border: 1px solid #5a4028;
+}
+
+/* ── Attempt filmstrip ─────────────────────────────────── */
+
+.better-img-gen-wb-strip-wrap {
+    padding-top: 10px;
+}
+
+.better-img-gen-wb-strip-label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: #8a7a60;
+    margin-bottom: 6px;
+}
+
+.better-img-gen-wb-strip {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+}
+
+.better-img-gen-wb-thumb {
+    position: relative;
+    flex: 0 0 auto;
+    width: 74px;
+    height: 100px;
+    cursor: pointer;
+    border: 2px solid transparent;
+    border-radius: 3px;
+    overflow: hidden;
+    background: #0f0d0b;
+}
+
+.better-img-gen-wb-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.better-img-gen-wb-thumb:hover {
+    border-color: #5a4a3a;
+}
+
+.better-img-gen-wb-thumb.on {
+    border-color: #e08a4e;
+}
+
+.better-img-gen-wb-thumb-n {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-size: 9px;
+    padding: 1px 0;
+    background: rgba(15, 13, 11, 0.82);
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-thumb.on .better-img-gen-wb-thumb-n {
+    color: #e08a4e;
+}
+
+/* ── Controls side ─────────────────────────────────────── */
+
+.better-img-gen-wb-controls {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    background: #231f1c;
+    border-left: 1px solid #3d3530;
+}
+
+.better-img-gen-wb-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px;
+}
+
+.better-img-gen-wb-block {
+    margin-bottom: 16px;
+}
+
+.better-img-gen-wb-block-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 7px;
+}
+
+.better-img-gen-wb-block-head h3 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: normal;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-notice {
+    font-size: 11px;
+    line-height: 1.55;
+    padding: 8px 10px;
+    margin-bottom: 14px;
+    border: 1px solid #5a4028;
+    border-left-width: 3px;
+    border-radius: 3px;
+    background: #2b2318;
+    color: #d8b060;
+}
+
+.better-img-gen-wb-notice[hidden] {
+    display: none;
+}
+
+.better-img-gen-wb-derived {
+    margin-top: 6px;
+    padding: 7px 9px;
+    border-radius: 3px;
+    background: #1b1815;
+    border: 1px dashed #5a4a3a;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #8a7a60;
+    word-break: break-word;
+}
+
+.better-img-gen-wb-derived b {
+    color: #e08a4e;
+    font-weight: normal;
+}
+
+.better-img-gen-wb-seedrow {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+}
+
+.better-img-gen-wb-seedrow .better-img-gen-input {
+    width: 140px;
+}
+
+.better-img-gen-wb-summary {
+    font-size: 11px;
+    color: #8a7a60;
+    margin-bottom: 8px;
+}
+
+.better-img-gen-wb-summary b {
+    color: #e08a4e;
+    font-weight: normal;
+}
+
+#bimg-wb-filter {
+    margin-bottom: 8px;
+}
+
+/* ── Compact stack rows ────────────────────────────────── */
+
+.better-img-gen-wb-row {
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    background: #2f2a26;
+    margin-bottom: 5px;
+    overflow: hidden;
+}
+
+.better-img-gen-wb-row.off {
+    opacity: 0.5;
+}
+
+.better-img-gen-wb-row.changed {
+    border-left: 2px solid #e08a4e;
+}
+
+.better-img-gen-wb-row-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    cursor: pointer;
+}
+
+.better-img-gen-wb-row-head:hover {
+    background: #3d3530;
+}
+
+.better-img-gen-wb-row-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: #f0dcc0;
+}
+
+.better-img-gen-wb-row.off .better-img-gen-wb-row-name {
+    color: #d4c4a8;
+}
+
+.better-img-gen-wb-badge {
+    font-size: 9px;
+    padding: 1px 5px;
+    border-radius: 2px;
+    border: 1px solid #5a4a3a;
+    color: #8a7a60;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    white-space: nowrap;
+}
+
+.better-img-gen-wb-badge.triggered {
+    color: #d8b060;
+    border-color: #5a4028;
+}
+
+.better-img-gen-wb-badge.firing {
+    color: #e08a4e;
+    border-color: #e08a4e;
+    background: #2b2318;
+}
+
+.better-img-gen-wb-stop {
+    display: flex;
+    align-items: center;
+}
+
+.better-img-gen-wb-stop input[type="range"] {
+    width: 84px;
+    accent-color: #e08a4e;
+    margin: 0;
+}
+
+.better-img-gen-wb-stop input[type="checkbox"] {
+    accent-color: #e08a4e;
+    margin: 0;
+}
+
+.better-img-gen-wb-readout {
+    /* Wide enough for an unlinked pair ("1.00 / 0.60") on one line: wrapping
+       it would make that row taller than the rest of the stack. */
+    flex: 0 0 76px;
+    text-align: right;
+    white-space: nowrap;
+    font-size: 11px;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-caret {
+    color: #8a7a60;
+    font-size: 9px;
+    transition: transform 0.12s;
+}
+
+.better-img-gen-wb-row.open .better-img-gen-wb-caret {
+    transform: rotate(90deg);
+}
+
+.better-img-gen-wb-row-body {
+    display: none;
+    padding: 6px 10px 10px;
+    border-top: 1px solid #3d3530;
+}
+
+.better-img-gen-wb-row.open .better-img-gen-wb-row-body {
+    display: block;
+}
+
+.better-img-gen-wb-check {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    font-size: 11.5px;
+    margin: 2px 0 9px;
+}
+
+.better-img-gen-wb-check input {
+    accent-color: #e08a4e;
+    margin: 0;
+}
+
+.better-img-gen-wb-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+.better-img-gen-wb-tag {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 2px;
+    background: #3a2d1f;
+    color: #e08a4e;
+    border: 1px solid #5a4028;
+}
+
+.better-img-gen-wb-tag.none {
+    background: none;
+    border-style: dashed;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-rowacts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+/* ── Footer ────────────────────────────────────────────── */
+
+.better-img-gen-wb-footer {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 14px;
+    border-top: 1px solid #3d3530;
+    background: #241f1b;
+}
+
+.better-img-gen-wb-dirty {
+    font-size: 11px;
+    color: #e08a4e;
+}
+
+.better-img-gen-wb-dirty.clean {
+    color: #8a7a60;
+}
+
+/* Accept is the terminal action, Regenerate the one pressed ten times, so
+   Regenerate keeps the solid fill and Accept is outlined. */
+.better-img-gen-btn-accept {
+    background: transparent;
+    border-color: #e08a4e;
+    color: #e08a4e;
+}
+
+.better-img-gen-btn-accept:hover:not(:disabled) {
+    background: #2b2318;
+}
+
+/* A row the stack filter has hidden. */
+.better-img-gen-wb-row[hidden] {
+    display: none;
+}
+
+/* ── Edit button on an image in the chat ───────────────── */
+
+.better-img-gen-img-box {
+    position: relative;
+}
+
+.better-img-gen-edit-image {
+    position: absolute;
+    bottom: 6px;
+    right: 6px;
+    width: 26px;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 3px;
+    background: rgba(15, 13, 11, 0.72);
+    border: 1px solid #5a4a3a;
+    color: #e08a4e;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.12s;
+    z-index: 2;
+}
+
+.better-img-gen-img-box:hover .better-img-gen-edit-image,
+.better-img-gen-edit-image:focus {
+    opacity: 1;
+}
+
+.better-img-gen-edit-image:hover {
+    background: #2b2318;
+    color: #f0dcc0;
+}
+
+/* ── Card links (Characters panel) ─────────────────────── */
+/*
+ * One row per card: which config generates for its chats. Keyed by the card's
+ * avatar filename, which is shown under the name so the key is never a
+ * mystery — two cards can share a name, and names get edited.
+ */
+
+.better-img-gen-link-count {
+    flex: 1;
+    font-size: 11px;
+    color: #8a7a60;
+}
+
+.better-img-gen-link-count b {
+    color: #e08a4e;
+    font-weight: normal;
+}
+
+.better-img-gen-link-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 9px;
+    margin-bottom: 5px;
+    background: #2f2a26;
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+}
+
+.better-img-gen-link-row.linked {
+    border-left: 2px solid #e08a4e;
+}
+
+.better-img-gen-link-row.dangling {
+    background: #2b2318;
+    border-color: #5a4028;
+}
+
+.better-img-gen-link-avatar {
+    position: relative;
+    flex: 0 0 30px;
+    width: 30px;
+    height: 30px;
+    border-radius: 3px;
+    overflow: hidden;
+    background: #5a4a3a;
+    color: #f0dcc0;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.better-img-gen-link-avatar img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.better-img-gen-link-avatar.missing {
+    background: none;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+    font-weight: normal;
+}
+
+.better-img-gen-link-name {
+    flex: 1;
+    min-width: 0;
+}
+
+.better-img-gen-link-name .n,
+.better-img-gen-link-name .f {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-link-name .n {
+    color: #f0dcc0;
+}
+
+.better-img-gen-link-name .f {
+    font-size: 10px;
+    color: #8a7a60;
+}
+
+.better-img-gen-link-badge {
+    font-size: 9px;
+    padding: 1px 6px;
+    border-radius: 2px;
+    border: 1px solid #e08a4e;
+    background: #2b2318;
+    color: #e08a4e;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    white-space: nowrap;
+}
+
+.better-img-gen-link-gone {
+    font-size: 11px;
+    color: #d8b060;
+    white-space: nowrap;
+}
+
+.better-img-gen-link-row .better-img-gen-select {
+    flex: 0 0 210px;
+    width: 210px;
+}
+
+
+/* ── Character LoRAs ───────────────────────────────────── */
+
+/* The LoRA half of a character card: one block, inside the card, so a
+   character is one thing on screen and not two. */
+.better-img-gen-char-lora {
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    background: #1e1b18;
+    padding: 10px 11px;
+    margin-top: 4px;
+}
+
+.better-img-gen-char-lora-head {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #8a7a60;
+    margin-bottom: 9px;
+}
+
+.better-img-gen-char-lora-add {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+}
+
+.better-img-gen-char-lora-add:hover {
+    border-color: #e08a4e;
+    color: #e08a4e;
+    background: none;
+}
+
+/* Whether this character's LoRA can load for the config on screen. */
+.better-img-gen-badge.better-img-gen-char-badge.on {
+    background: #3a2d1f;
+    color: #e08a4e;
+}
+
+.better-img-gen-badge.better-img-gen-char-badge.other {
+    background: #2a2a38;
+    color: #8a8aa0;
+}
+
+.better-img-gen-badge.better-img-gen-char-badge.never {
+    background: #4a2a2a;
+    color: #ff8080;
+}
+
+/* ── Workbench stack sections ──────────────────────────── */
+
+.better-img-gen-wb-sect {
+    margin-bottom: 11px;
+}
+
+.better-img-gen-wb-sect[hidden] {
+    display: none;
+}
+
+.better-img-gen-wb-sect-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 3px 0 5px;
+    border-bottom: 1px solid #3d3530;
+    margin-bottom: 6px;
+}
+
+.better-img-gen-wb-sect-name {
+    font-size: 11px;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    color: #f0dcc0;
+}
+
+.better-img-gen-wb-sect.style .better-img-gen-wb-sect-name { color: #c79ad4; }
+.better-img-gen-wb-sect.trigger .better-img-gen-wb-sect-name { color: #d8b060; }
+.better-img-gen-wb-sect.character .better-img-gen-wb-sect-name { color: #8fc89a; }
+
+.better-img-gen-wb-sect-count {
+    font-size: 10px;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-sect-note {
+    font-size: 10px;
+    line-height: 1.55;
+    color: #8a7a60;
+    margin: 0 0 7px;
+}
+
+.better-img-gen-wb-sect-empty {
+    font-size: 10.5px;
+    color: #8a7a60;
+    font-style: italic;
+    padding: 2px 0 6px;
+}
+
+/* A coloured edge carries the section down the rows, so a row still says
+   where it came from once the heading has scrolled away. */
+.better-img-gen-wb-sect.style .better-img-gen-wb-row { border-left: 2px solid #6a4f72; }
+.better-img-gen-wb-sect.trigger .better-img-gen-wb-row { border-left: 2px solid #6a5430; }
+.better-img-gen-wb-sect.character .better-img-gen-wb-row { border-left: 2px solid #41663f; }
+.better-img-gen-wb-sect.style .better-img-gen-wb-row.changed { border-left-color: #e08a4e; }
+
+.better-img-gen-wb-badge.character {
+    color: #8fc89a;
+    border-color: #41663f;
+}
+
+/* Something the workbench shows but does not let you edit here. */
+.better-img-gen-wb-readonly {
+    font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 3px;
+    background: #1e1b18;
+    border: 1px solid #3d3530;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-readonly b {
+    color: #e08a4e;
+    font-weight: normal;
+}
+
+/* ── LoRA thumbnails and nicknames ──────────────────────
+   The thumbnail is a placeholder until an image loads into it, because most
+   libraries have previews for only some of their LoRAs and a broken image
+   icon would be worse than the empty frame. */
+
+.better-img-gen-lora-thumb {
+    flex: 0 0 auto;
+    width: 34px;
+    height: 34px;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    background: #1a1714;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.better-img-gen-lora-thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+/* The empty frame is drawn, not written: a glyph placeholder depends on the
+   font having it, and a missing one shows as a hex box. */
+.better-img-gen-lora-thumb.empty {
+    border-style: dashed;
+    background-image: repeating-linear-gradient(
+        45deg, #241f1b 0 3px, transparent 3px 7px);
+}
+
+.better-img-gen-lora-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    flex: 1;
+    min-width: 0;
+}
+
+.better-img-gen-lora-file {
+    font-size: 10px;
+    color: #8a7a60;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-lora-card.off .better-img-gen-lora-thumb,
+.better-img-gen-lora-card.off .better-img-gen-lora-file {
+    opacity: 0.45;
+}
+
+/* Picker rows: a bigger frame, since choosing is the thing thumbnails are for. */
+.better-img-gen-pick-thumb {
+    width: 40px;
+    height: 40px;
+}
+
+.better-img-gen-pick-names {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    flex: 1;
+    min-width: 0;
+}
+
+.better-img-gen-pick-name {
+    color: #f0dcc0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.better-img-gen-pick-file {
+    font-size: 10px;
+    color: #8a7a60;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Workbench rows are tighter than cards, so the frame is too. */
+.better-img-gen-wb-thumb {
+    width: 26px;
+    height: 26px;
+}
+
+.better-img-gen-wb-row.off .better-img-gen-wb-thumb {
+    opacity: 0.45;
+}
+
+/* The character card names its LoRA beside the section heading. */
+.better-img-gen-char-lora-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.better-img-gen-char-lora-label {
+    flex: 0 0 auto;
+}
+
+.better-img-gen-char-lora-head .better-img-gen-lora-thumb {
+    width: 28px;
+    height: 28px;
+}
+
+.better-img-gen-char-lora-head .better-img-gen-lora-name {
+    font-size: 12px;
+    text-transform: none;
+    letter-spacing: 0;
+    color: #f0dcc0;
+}
+
+.better-img-gen-char-lora-head .better-img-gen-lora-file {
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+/* ── The Character block of a character test ──────────────
+   Only the test screen has one. Tinted green and ruled down its left edge to
+   say what the stack sections already say with that colour: this is the
+   character's, not the config's and not this image's. */
+
+.better-img-gen-wb-char {
+    border: 1px solid #41663f;
+    border-left-width: 3px;
+    border-radius: 3px;
+    background: #22291f;
+    padding: 10px 11px 11px;
+    margin-bottom: 16px;
+}
+
+.better-img-gen-wb-char[hidden] {
+    display: none;
+}
+
+.better-img-gen-wb-char .better-img-gen-wb-block-head {
+    margin-bottom: 4px;
+}
+
+.better-img-gen-wb-who {
+    color: #8fc89a;
+}
+
+.better-img-gen-wb-char-sub {
+    font-size: 10.5px;
+    color: #8a7a60;
+    line-height: 1.55;
+    margin: 0 0 9px;
+}
+
+.better-img-gen-wb-char-sub code {
+    color: #8fc89a;
+}
+
+.better-img-gen-wb-char .better-img-gen-field > label {
+    color: #9aab92;
+}
+
+/* The character's LoRA, stated rather than edited: the file and its bases
+   belong to her card, and only her strength is tunable from here. */
+.better-img-gen-wb-lorabar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    padding: 6px 8px;
+    margin: 6px 0 10px;
+    background: #1b1f19;
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    color: #8a7a60;
+}
+
+.better-img-gen-wb-lorabar b {
+    color: #d4c4a8;
+    font-weight: normal;
+}
+
+.better-img-gen-wb-saverow {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+}
+
+.better-img-gen-btn-char {
+    background: #2f4a30;
+    border-color: #41663f;
+    color: #d6ecd8;
+}
+
+.better-img-gen-btn-char:hover {
+    background: #3a5b3b;
+}
+
+/* A LoRA that cannot load for this config at all. */
+.better-img-gen-wb-badge.never {
+    color: #ff8080;
+    border-color: #6a3838;
+}
+
+/* The name coming through unreplaced, which is what the generation warns
+   about — worth reading as a fault rather than as text. */
+.better-img-gen-wb-derived .missing {
+    color: #ff8080;
+}
+
+.better-img-gen-field-hint.warn {
+    color: #d8b060;
+}
+
+/* ── Quick bar (edge rail) ─────────────────────────────────
+   Parked on an edge of the window: a narrow tab when closed, a panel that
+   slides out from it when open. Fixed to the viewport rather than to any host
+   container, because ST rebuilds its panels and would take the rail with them.
+   z-index sits under jQuery UI dialogs (100+) so the settings modal it opens
+   is never trapped behind it. */
+
+.better-img-gen-hud {
+    position: fixed;
+    z-index: 60;
+    display: flex;
+    align-items: stretch;
+    font-family: 'Cascadia Code', Consolas, monospace;
+    font-size: 12px;
+    color: #d4c4a8;
+    background: #1e1b18;
+    border: 1px solid #5a4a3a;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, .55);
+    user-select: none;
+}
+
+.better-img-gen-hud[data-side="right"] {
+    right: 0;
+    border-right: none;
+    border-radius: 5px 0 0 5px;
+}
+
+.better-img-gen-hud[data-side="left"] {
+    left: 0;
+    flex-direction: row-reverse;
+    border-left: none;
+    border-radius: 0 5px 5px 0;
+}
+
+.better-img-gen-hud.dragging {
+    opacity: .92;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, .75);
+}
+
+/* The tab: all that is visible when the rail is closed. */
+.better-img-gen-hud-tab {
+    flex: 0 0 26px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 10px 0;
+    background: #241f1b;
+    color: #e08a4e;
+    cursor: pointer;
+}
+
+.better-img-gen-hud-tab:hover {
+    background: #3d3530;
+}
+
+.better-img-gen-hud[data-side="right"] .better-img-gen-hud-tab {
+    border-right: 1px solid #3d3530;
+}
+
+.better-img-gen-hud[data-side="left"] .better-img-gen-hud-tab {
+    border-left: 1px solid #3d3530;
+}
+
+.better-img-gen-hud-logo {
+    font-size: 14px;
+    line-height: 1;
+}
+
+.better-img-gen-hud-vtext {
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    font-size: 10px;
+    letter-spacing: 1px;
+    color: #8a7a60;
+}
+
+.better-img-gen-hud-grip {
+    color: #6a5a46;
+    font-size: 12px;
+    line-height: 1;
+    cursor: grab;
+}
+
+.better-img-gen-hud-grip:active {
+    cursor: grabbing;
+}
+
+/* The panel. Closed is the default so a fresh install costs 26px, not 240. */
+.better-img-gen-hud-body {
+    display: none;
+    width: 240px;
+    padding: 10px;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 80vh;
+    overflow-y: auto;
+}
+
+.better-img-gen-hud.open .better-img-gen-hud-body {
+    display: flex;
+}
+
+.better-img-gen-hud-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.better-img-gen-hud-name {
+    flex: 1;
+    color: #f0dcc0;
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Three states, and only ones we can stand behind: no URL, answered within
+   the cache window, not checked recently. Never "connected" on a URL alone. */
+.better-img-gen-hud-dot {
+    font-size: 10px;
+}
+
+.better-img-gen-hud-dot.good    { color: #80c080; }
+.better-img-gen-hud-dot.unknown { color: #8a7a60; }
+.better-img-gen-hud-dot.bad     { color: #ff8080; }
+
+.better-img-gen-hud-linked {
+    color: #e08a4e;
+    font-size: 10px;
+    line-height: 1.45;
+}
+
+.better-img-gen-hud .better-img-gen-field {
+    margin: 0;
+}
+
+.better-img-gen-hud .better-img-gen-select,
+.better-img-gen-hud .better-img-gen-input,
+.better-img-gen-hud .better-img-gen-textarea {
+    width: 100%;
+}
+
+.better-img-gen-hud-gen {
+    width: 100%;
+}
+
+.better-img-gen-hud-prog-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: #8a7a60;
+    margin-bottom: 3px;
+}
+
+.better-img-gen-hud-prog-bar {
+    height: 4px;
+    background: #241f1b;
+    border-radius: 2px;
+    overflow: hidden;
+}
+
+.better-img-gen-hud-prog-bar > i {
+    display: block;
+    height: 100%;
+    width: 0;
+    background: #e08a4e;
+    transition: width .3s ease;
+}
+
+.better-img-gen-hud-section {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: #8a7a60;
+    border-bottom: 1px solid #3d3530;
+    padding-bottom: 3px;
+}
+
+.better-img-gen-hud-recent {
+    display: flex;
+    gap: 5px;
+}
+
+.better-img-gen-hud-recent-item {
+    width: 38px;
+    height: 38px;
+    border: 1px solid #5a4a3a;
+    border-radius: 3px;
+    background-color: #2f2a26;
+    background-size: cover;
+    background-position: center;
+    cursor: pointer;
+}
+
+.better-img-gen-hud-recent-item:hover {
+    border-color: #e08a4e;
+}
+
+.better-img-gen-hud-empty {
+    color: #6a5a46;
+    font-size: 10px;
+    font-style: italic;
+}
+
+.better-img-gen-hud-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.better-img-gen-hud-actions .better-img-gen-btn {
+    flex: 1;
+}
+
+/* A narrow window has no room to give up 240px to a panel, and the tab alone
+   is still a one-click way into the settings modal. */
+@media (max-width: 600px) {
+    .better-img-gen-hud-body {
+        width: 200px;
+    }
+}
+
+/* ── Characters: the cards they appear on ───────────────── */
+
+.better-img-gen-char-card .better-img-gen-card-header {
+    gap: 8px;
+    justify-content: flex-start;
+}
+
+.better-img-gen-char-card .better-img-gen-card-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* The cards a character is on, read without opening their card. */
+.better-img-gen-char-pips {
+    display: flex;
+    gap: 3px;
+    flex: 0 0 auto;
+}
+
+.better-img-gen-char-pip {
+    position: relative;
+    width: 16px;
+    height: 16px;
+    border-radius: 2px;
+    overflow: hidden;
+    background: #5a4a3a;
+    color: #f0dcc0;
+    font-size: 9px;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.better-img-gen-char-pip img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.better-img-gen-char-pip.none,
+.better-img-gen-char-pip.missing {
+    background: none;
+    border: 1px dashed #5a4a3a;
+    color: #8a7a60;
+    font-weight: normal;
+}
+
+.better-img-gen-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+.better-img-gen-card-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 4px 2px 2px;
+    background: #2f2a26;
+    border: 1px solid #5a4a3a;
+    border-radius: 12px;
+    font-size: 11px;
+}
+
+.better-img-gen-card-chip .n {
+    color: #d4c4a8;
+    padding-right: 2px;
+}
+
+.better-img-gen-card-chip.here {
+    background: #3a2d1f;
+    border-color: #e08a4e;
+}
+
+.better-img-gen-card-chip.here .n {
+    color: #e08a4e;
+}
+
+.better-img-gen-chip-x {
+    background: none;
+    border: none;
+    color: #8a7a60;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 3px;
+    cursor: pointer;
+}
+
+.better-img-gen-chip-x:hover {
+    color: #f0dcc0;
+}
+
+.better-img-gen-char-linkrow {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+/* The section for the chat that is open. */
+.better-img-gen-char-here {
+    border: 1px solid #5a4028;
+    border-radius: 3px;
+    background: #241f1a;
+    padding: 10px 11px;
+    margin-bottom: 12px;
+}
+
+.better-img-gen-char-here-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 9px;
+}
+
+.better-img-gen-char-here-head .lbl {
+    font-size: 11px;
+    color: #e08a4e;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.better-img-gen-char-here .better-img-gen-notice {
+    margin-bottom: 0;
+}
+
+.better-img-gen-char-here .better-img-gen-card:last-child {
+    margin-bottom: 0;
+}
+
+/* The collapsed list of everyone who is not on the open card. */
+.better-img-gen-disclose {
+    border: 1px solid #3d3530;
+    border-radius: 3px;
+    background: #231f1c;
+}
+
+.better-img-gen-disclose-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 11px;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s;
+}
+
+.better-img-gen-disclose-head:hover {
+    background: #3d3530;
+}
+
+.better-img-gen-disclose-head .lbl {
+    color: #f0dcc0;
+    font-size: 12px;
+}
+
+.better-img-gen-disclose-head .n {
+    color: #8a7a60;
+    font-size: 12px;
+}
+
+.better-img-gen-disclose.open .better-img-gen-disclose-head {
+    border-bottom: 1px solid #3d3530;
+}
+
+.better-img-gen-disclose.open .better-img-gen-card-toggle {
+    transform: rotate(90deg);
+}
+
+.better-img-gen-disclose-body {
+    display: none;
+    padding: 10px 11px 11px;
+}
+
+.better-img-gen-disclose.open .better-img-gen-disclose-body {
+    display: block;
+}
+
+/* One group per card inside that list. */
+.better-img-gen-char-group {
+    margin-bottom: 12px;
+}
+
+.better-img-gen-char-group:last-child {
+    margin-bottom: 0;
+}
+
+.better-img-gen-char-group-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    color: #8a7a60;
+}
+
+.better-img-gen-char-group-head .n {
+    color: #f0dcc0;
+}
+
+.better-img-gen-char-group-head.none {
+    border-top: 1px dashed #5a4a3a;
+    padding-top: 10px;
 }

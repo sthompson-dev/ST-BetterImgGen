@@ -8,5 +8,5 @@
     "author": "ST-BetterImgGen",
     "version": "2.0.0",
     "homePage": "",
-    "description": "A powerful ComfyUI-powered image generation extension with prompt templates, LoRA auto-loading, per-character SD tags, and a full generation pipeline."
+    "description": "A powerful ComfyUI-powered image generation extension with prompt templates, a per-config LoRA stack, per-character SD tags, and a full generation pipeline."
 }
